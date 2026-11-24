@@ -13,10 +13,72 @@
  </Window.Resources>
 
  <Window.Styles>
-  <!-- WPF default control font is 12px; Fluent defaults to 14px. -->
-  <Style Selector="Button">
-   <Setter Property="FontSize" Value="12"/>
-   <Setter Property="Cursor" Value="Hand"/>
+ <!-- Стили поля поиска (точные цвета, hover, focus и тень) -->
+  <Style Selector="TextBox.searchBox">
+   <Setter Property="Background" Value="#23262D"/>
+   <Setter Property="BorderBrush" Value="#454B57"/>
+   <Setter Property="BorderThickness" Value="1"/>
+   <Setter Property="CornerRadius" Value="6"/>
+   <Setter Property="Foreground" Value="#ffffff"/>
+   <Setter Property="CaretBrush" Value="#4C8DFF"/>
+  </Style>
+
+  <!-- Placeholder (Watermark) -->
+  <Style Selector="TextBox.searchBox /template/ TextBlock#PART_Watermark">
+   <Setter Property="Foreground" Value="#ffffff"/>
+  </Style>
+
+  <!-- Наведение: фон 292D35 и рамка 454B57 -->
+  <Style Selector="TextBox.searchBox:pointerover /template/ Border#PART_BorderElement">
+   <Setter Property="Background" Value="#292D35"/>
+   <Setter Property="BorderBrush" Value="#454B57"/>
+  </Style>
+
+  <!-- Фокус/ввод текста: фон 23262D, рамка и box-shadow 0 0 0 2px rgba(76, 141, 255, 0.25) -->
+  <Style Selector="TextBox.searchBox:focus /template/ Border#PART_BorderElement">
+   <Setter Property="Background" Value="#23262D"/>
+   <Setter Property="BorderBrush" Value="#4C8DFF"/>
+   <Setter Property="BoxShadow" Value="0 0 0 2 #404C8DFF"/>
+  </Style>
+
+  <!-- Светлая тема для поиска (на случай переключения) -->
+  <Style Selector="TextBox.searchBox.lightSearch">
+   <Setter Property="Background" Value="#FFFFFF"/>
+   <Setter Property="BorderBrush" Value="#CBD5E1"/>
+   <Setter Property="Foreground" Value="#1E293B"/>
+  </Style>
+  <Style Selector="TextBox.searchBox.lightSearch /template/ TextBlock#PART_Watermark">
+   <Setter Property="Foreground" Value="#94A3B8"/>
+  </Style>
+  <Style Selector="TextBox.searchBox.lightSearch:pointerover /template/ Border#PART_BorderElement">
+   <Setter Property="Background" Value="#F8FAFC"/>
+   <Setter Property="BorderBrush" Value="#94A3B8"/>
+  </Style>
+  <Style Selector="TextBox.searchBox.lightSearch:focus /template/ Border#PART_BorderElement">
+   <Setter Property="Background" Value="#FFFFFF"/>
+   <Setter Property="BorderBrush" Value="#2563EB"/>
+   <Setter Property="BoxShadow" Value="0 0 0 2 #402563EB"/>
+  </Style>
+ <Style Selector="Window">
+   <Setter Property="Transitions">
+    <Transitions>
+     <BrushTransition Property="Window.Background" Duration="0:0:0.25"/>
+    </Transitions>
+   </Setter>
+  </Style>
+  <Style Selector="Border#TopBar, Border#TabsBarBorder, Border#ComponentLibraryBorder, Border#LeftToolbarBorder, Border#ViewportBorder, Border#StatusBar">
+   <Setter Property="Transitions">
+    <Transitions>
+     <BrushTransition Property="Background" Duration="0:0:0.25"/>
+    </Transitions>
+   </Setter>
+  </Style>
+  <Style Selector="Grid#Viewport, Canvas#SchematicCanvas">
+   <Setter Property="Transitions">
+    <Transitions>
+     <BrushTransition Property="Background" Duration="0:0:0.25"/>
+    </Transitions>
+   </Setter>
   </Style>
  <Style Selector="Button.cat">
    <Setter Property="Margin" Value="2"/>
@@ -62,44 +124,48 @@
    <Setter Property="BorderBrush" Value="{DynamicResource ToolBtnHoverBorder}"/>
   </Style>
 
-  <!-- Запуск: обычное состояние, наведение и нажатие -->
-  <Style Selector="Button.runButton:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-    <Setter Property="Background" Value="#2563EB"/>
+  <!-- Запуск (Зеленый): обычное состояние, наведение и нажатие -->
+  <Style Selector="Button.runButton">
+    <Setter Property="Background" Value="#16A34A"/>
     <Setter Property="Foreground" Value="White"/>
-    <Setter Property="BorderBrush" Value="#2563EB"/>
+    <Setter Property="BorderBrush" Value="#15803D"/>
+  </Style>
+  <Style Selector="Button.runButton:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#15803D"/>
+    <Setter Property="Foreground" Value="White"/>
+    <Setter Property="BorderBrush" Value="#166534"/>
   </Style>
   <Style Selector="Button.runButton:pressed /template/ ContentPresenter#PART_ContentPresenter">
-    <Setter Property="Background" Value="#2563EB"/>
+    <Setter Property="Background" Value="#14532D"/>
     <Setter Property="Foreground" Value="White"/>
-    <Setter Property="BorderBrush" Value="#2563EB"/>
+    <Setter Property="BorderBrush" Value="#14532D"/>
   </Style>
 
-  <!-- Стоп: обычное состояние, наведение и нажатие -->
-  <Style Selector="Button.stopButton:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+  <!-- Стоп (Красный): обычное состояние, наведение и нажатие -->
+  <Style Selector="Button.stopButton">
     <Setter Property="Background" Value="#DC2626"/>
     <Setter Property="Foreground" Value="White"/>
-    <Setter Property="BorderBrush" Value="#DC2626"/>
+    <Setter Property="BorderBrush" Value="#B91C1C"/>
+  </Style>
+  <Style Selector="Button.stopButton:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#B91C1C"/>
+    <Setter Property="Foreground" Value="White"/>
+    <Setter Property="BorderBrush" Value="#991B1B"/>
   </Style>
   <Style Selector="Button.stopButton:pressed /template/ ContentPresenter#PART_ContentPresenter">
-    <Setter Property="Background" Value="#DC2626"/>
+    <Setter Property="Background" Value="#991B1B"/>
     <Setter Property="Foreground" Value="White"/>
-    <Setter Property="BorderBrush" Value="#DC2626"/>
+    <Setter Property="BorderBrush" Value="#7F1D1D"/>
   </Style>
  </Window.Styles>
 
  <Grid>
   <Grid.RowDefinitions>
-   <!-- 0: Верхняя панель (меню и кнопки запуска) -->
-   <RowDefinition Height="37"/>
-   <!-- 1: Панель инструментов (категории) -->
-   <RowDefinition Height="Auto"/>
-   <!-- 2: Панель вкладок (строго по высоте вкладок) -->
-   <RowDefinition Height="Auto"/>
-   <!-- 3: Рабочее поле (растягивается на ВСЮ оставшуюся высоту!) -->
-   <RowDefinition Height="*"/>
-   <!-- 4: Нижний статус-бар -->
-   <RowDefinition Height="26"/>
-  </Grid.RowDefinitions>
+    <RowDefinition Height="37"/>
+    <RowDefinition Height="Auto"/>
+    <RowDefinition Height="*"/>
+    <RowDefinition Height="26"/>
+    </Grid.RowDefinitions>
 
   <!-- 0. ВЕРХНЯЯ СТРОКА: меню слева, запуск/тема/язык справа -->
   <Border x:Name="TopBar" Grid.Row="0" Background="White" BorderBrush="#D9E1EC" BorderThickness="0,0,0,1">
@@ -145,149 +211,38 @@
 
         <Button x:Name="RunButton"
                 Classes="runButton"
-                Content="▶ Запуск"
                 Click="Run_Click"
                 Cursor="Hand"
-                Padding="10,5"
-                Background="#2563EB"
-                Foreground="White"
-                BorderBrush="#2563EB"
+                Padding="11,5"
                 BorderThickness="1"
-                CornerRadius="5"/>
+                CornerRadius="5">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <Path Width="9" Height="10" Data="M 1,0.5 L 9,5 L 1,9.5 Z" Fill="White" Stretch="Uniform" VerticalAlignment="Center"/>
+            <TextBlock x:Name="RunButtonText" Text="Запуск" Foreground="White" FontWeight="SemiBold" FontSize="11.5" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
 
         <Button x:Name="StopButton"
                 Classes="stopButton"
-                Content="■ Стоп"
                 Click="Stop_Click"
                 Cursor="Hand"
-                Padding="10,5"
-                Background="#DC2626"
-                Foreground="White"
-                BorderBrush="#DC2626"
+                Padding="11,5"
                 BorderThickness="1"
-                CornerRadius="5"/>
+                CornerRadius="5"
+                IsVisible="False">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <Rectangle Width="9" Height="9" RadiusX="1" RadiusY="1" Fill="White" VerticalAlignment="Center"/>
+            <TextBlock x:Name="StopButtonText" Text="Стоп" Foreground="White" FontWeight="SemiBold" FontSize="11.5" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
       </StackPanel>
     </Grid>
   </Border>
 
-  <!-- 1. ПАНЕЛЬ ИНСТРУМЕНТОВ (Категории и палитра) -->
-  <!-- 1. ПАНЕЛЬ ИНСТРУМЕНТОВ (Категории и палитра) -->
-  <Border x:Name="ToolboxBorder" Grid.Row="1" VerticalAlignment="Bottom" Background="White" BorderBrush="#D9E1EC" BorderThickness="0" Padding="9,2,9,6">
-    <Grid>
-      <Grid.RowDefinitions>
-        <RowDefinition Height="Auto"/>
-        <RowDefinition Height="Auto"/>
-        <RowDefinition Height="Auto"/>
-      </Grid.RowDefinitions>
-
-      <!-- Панель категорий кнопок -->
-      <WrapPanel x:Name="CategoryPanel" Grid.Row="0" Margin="0,0,0,5" VerticalAlignment="Center">
-        <!-- 1. Электропитание -->
-        <Button Classes="cat" Click="CategoryPower_Click" ToolTip.Tip="Электропитание" ToolTip.ShowDelay="350">
-          <Path Width="22" Height="22" Data="M 14,0 L 5,12 L 11,12 L 8,22 L 19,8 L 13,8 Z" Fill="Black" Stretch="Uniform">
-            <Path.RenderTransform>
-              <TranslateTransform X="3"/>
-            </Path.RenderTransform>
-          </Path>
-        </Button>
-        <!-- 2. Автоматы -->
-        <Button Classes="cat" Click="CategoryBreakers_Click" ToolTip.Tip="Автоматы" ToolTip.ShowDelay="350">
-          <Canvas Width="22" Height="22">
-            <Rectangle Canvas.Left="5" Canvas.Top="0.5" Width="12" Height="21" RadiusX="1.8" RadiusY="1.8" Fill="White" Stroke="Black" StrokeThickness="1.2"/>
-            <Ellipse Canvas.Left="7.0" Canvas.Top="1.8" Width="2.4" Height="2.4" Fill="Black"/>
-            <Ellipse Canvas.Left="12.6" Canvas.Top="1.8" Width="2.4" Height="2.4" Fill="Black"/>
-            <Rectangle Canvas.Left="3" Canvas.Top="5" Width="16" Height="12" RadiusX="1.8" RadiusY="1.8" Fill="White" Stroke="Black" StrokeThickness="1.3"/>
-            <Rectangle Canvas.Left="6.8" Canvas.Top="7.5" Width="3.2" Height="5" RadiusX="0.8" RadiusY="0.8" Fill="Black"/>
-            <Rectangle Canvas.Left="12.6" Canvas.Top="7.5" Width="3.2" Height="5" RadiusX="0.8" RadiusY="0.8" Fill="Black"/>
-            <Rectangle Canvas.Left="5.8" Canvas.Top="11.8" Width="11" Height="2.8" RadiusX="1.1" RadiusY="1.1" Fill="Black"/>
-            <Ellipse Canvas.Left="7.0" Canvas.Top="17.7" Width="2.4" Height="2.4" Fill="Black"/>
-            <Ellipse Canvas.Left="12.6" Canvas.Top="17.7" Width="2.4" Height="2.4" Fill="Black"/>
-          </Canvas>
-        </Button>
-        <!-- 3. Контакторы и переключатели -->
-        <Button Classes="cat" Click="CategoryContactors_Click" ToolTip.Tip="Контакторы и переключатели" ToolTip.ShowDelay="350">
-          <Canvas Width="22" Height="22">
-            <Line StartPoint="0,11" EndPoint="5,11" Stroke="Black" StrokeThickness="1.4"/>
-            <Ellipse Canvas.Left="5" Canvas.Top="9" Width="4" Height="4" Fill="Black"/>
-            <Ellipse Canvas.Left="16" Canvas.Top="9" Width="4" Height="4" Fill="Black"/>
-            <Line StartPoint="7,10" EndPoint="20,2" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="18,11" EndPoint="23,11" Stroke="Black" StrokeThickness="1.4"/>
-          </Canvas>
-        </Button>
-        <!-- 4. Моторы -->
-        <Button Classes="cat" Click="CategoryMotors_Click" ToolTip.Tip="Моторы" ToolTip.ShowDelay="350">
-          <Canvas Width="22" Height="22">
-            <Ellipse Canvas.Left="2" Canvas.Top="2" Width="18" Height="18" Stroke="Black" StrokeThickness="1.7"/>
-            <TextBlock Canvas.Left="5.3" Canvas.Top="3" Width="10" Height="16" Text="M" Foreground="Black" FontSize="11" FontWeight="SemiBold" TextAlignment="Center" VerticalAlignment="Center"/>
-          </Canvas>
-        </Button>
-        <!-- 7. Кнопки -->
-        <Button Classes="cat" Click="CategoryButtons_Click" ToolTip.Tip="Кнопки" ToolTip.ShowDelay="350">
-          <Canvas Width="22" Height="22" RenderTransformOrigin="50%,50%">
-            <Canvas.RenderTransform>
-              <ScaleTransform ScaleX="1.08" ScaleY="1.08"/>
-            </Canvas.RenderTransform>
-            <Line StartPoint="11,0.5" EndPoint="11,6" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="7,3" EndPoint="11,7" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="11,7" EndPoint="15,3" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="4,8.5" EndPoint="18,8.5" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="6,12" EndPoint="10,12" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="12,12" EndPoint="16,12" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="6,12" EndPoint="6,18" Stroke="Black" StrokeThickness="1.4"/>
-            <Line StartPoint="16,12" EndPoint="16,18" Stroke="Black" StrokeThickness="1.4"/>
-            <Ellipse Canvas.Left="4" Canvas.Top="17" Width="4" Height="4" Stroke="Black" StrokeThickness="1.4" Fill="White"/>
-            <Ellipse Canvas.Left="14" Canvas.Top="17" Width="4" Height="4" Stroke="Black" StrokeThickness="1.4" Fill="White"/>
-            <Ellipse Canvas.Left="5.3" Canvas.Top="18.3" Width="1.4" Height="1.4" Fill="White"/>
-            <Ellipse Canvas.Left="15.3" Canvas.Top="18.3" Width="1.4" Height="1.4" Fill="White"/>
-          </Canvas>
-        </Button>
-        <!-- 9. Катушки -->
-        <Button Classes="cat" Click="CategoryCoils_Click" ToolTip.Tip="Катушки" ToolTip.ShowDelay="350">
-          <Canvas Width="22" Height="22" RenderTransformOrigin="50%,50%">
-            <Canvas.RenderTransform>
-              <ScaleTransform ScaleX="1.08" ScaleY="1.08"/>
-            </Canvas.RenderTransform>
-            <Line StartPoint="11,0.5" EndPoint="11,6" Stroke="Black" StrokeThickness="1.7"/>
-            <Rectangle Canvas.Left="5" Canvas.Top="6" Width="12" Height="7" Stroke="Black" StrokeThickness="1.7" Fill="Transparent"/>
-            <Line StartPoint="11,13" EndPoint="11,19" Stroke="Black" StrokeThickness="1.7"/>
-          </Canvas>
-        </Button>
-      </WrapPanel>
-
-      <!-- Ряд подкатегорий -->
-      <Border x:Name="SubcategoryRow" Grid.Row="1" IsVisible="False"
-              Background="#F1F5F9" CornerRadius="8"
-              Padding="6,5" Margin="0,2,0,2">
-        <WrapPanel x:Name="SubcategoryPanel"/>
-      </Border>
-
-      <!-- Выпадающий ряд элементов палитры -->
-       <Border x:Name="PaletteRow" Grid.Row="2" IsVisible="False"
-              Background="#F1F5F9" CornerRadius="8"
-              Padding="6,5" Margin="0,2,0,2">
-        <Grid ColumnDefinitions="Auto,*">
-          <Button x:Name="BackToSubcategoriesButton"
-                  Grid.Column="0"
-                  Classes="pal"
-                  Content="‹"
-                  Click="BackToSubcategories_Click"
-                  Width="26" Padding="0"
-                  Margin="0,0,6,4"
-                  FontSize="15" FontWeight="Bold"
-                  HorizontalContentAlignment="Center"
-                  VerticalContentAlignment="Center"
-                  VerticalAlignment="Stretch"/>
-          <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" MaxHeight="94">
-            <WrapPanel x:Name="PalettePanel"/>
-          </ScrollViewer>
-        </Grid>
-      </Border>
-    </Grid>
-  </Border>
 
   <!-- 2. ПАНЕЛЬ ВКЛАДОК (под инструментами, прямо над холстом) -->
   <Border x:Name="TabsBarBorder"
-          Grid.Row="2"
+          Grid.Row="1"
           Background="#F8FAFC"
           BorderBrush="#E2E8F0"
           BorderThickness="0,0,0,1"
@@ -315,38 +270,15 @@
     </ScrollViewer>
   </Border>
 
-  <!-- 3. РАБОЧАЯ ОБЛАСТЬ (ТУЛБАР СЛЕВА + ХОЛСТ) -->
-  <Grid Grid.Row="3" ColumnDefinitions="Auto,*">
-   <Border x:Name="LeftToolbarBorder"
-           Grid.Column="0"
-           Margin="10,10,0,10"
-           Padding="4,6"
-           CornerRadius="7"
-           Background="White"
-           BorderBrush="#D6DEE9"
-           BorderThickness="1"
-           VerticalAlignment="Top">
-    <StackPanel Orientation="Vertical" Spacing="4">
-    <Border Height="1" Background="#CBD5E1" Margin="4,2"/>
-     <Button x:Name="HandToolButton" Classes="tool" Click="HandTool_Click" ToolTip.Tip="Перемещать поле (Space)">
-      <Path x:Name="HandToolIcon" Width="15" Height="15" Stretch="Uniform" Fill="#334155"
-            Data="M10,2 A1,1 0 0,1 12,2 L12,9 L13,9 A1,1 0 0,1 15,9 L15,10 L16,10 A1,1 0 0,1 18,10 L18,15 C18,19 15,22 11,22 C8,22 6,20 4,17 L2,14 A1,1 0 0,1 4,12 L7,14 L7,4 A1,1 0 0,1 9,4 L9,9 L10,9 Z"/>
-     </Button>
-     <Button x:Name="ZoomInButton" Classes="tool" Content="+" FontSize="15" Click="ZoomIn_Click" ToolTip.Tip="Приблизить"/>
-     <Button x:Name="ZoomOutButton" Classes="tool" Content="−" FontSize="15" Click="ZoomOut_Click" ToolTip.Tip="Отдалить"/>
-     <Button x:Name="UndoToolbarButton" Classes="tool" Content="↶" FontSize="15" Click="UndoToolbar_Click" ToolTip.Tip="Отменить (Ctrl+Z)"/>
-     <Button x:Name="RotateToolbarButton" Classes="tool" Content="↻" FontSize="15" Click="RotateToolbar_Click" ToolTip.Tip="Повернуть (R)"/>
-     <Button x:Name="DeleteToolbarButton" Classes="tool" Content="✕" FontSize="13" Click="DeleteToolbar_Click" ToolTip.Tip="Удалить (Del)"/>
-     <Button x:Name="WireColorToolbarButton" Classes="tool" Click="WireColorToolbar_Click" ToolTip.Tip="Цвет провода">
-      <Ellipse x:Name="WireColorDot" Width="13" Height="13" Fill="#8B4513" Stroke="#94A3B8" StrokeThickness="1"/>
-     </Button>
-    </StackPanel>
-   </Border>
-
-   <Border x:Name="ViewportBorder" Grid.Column="1" Margin="8,10,10,10" BorderBrush="#D6DEE9" BorderThickness="1" CornerRadius="7" Background="White" ClipToBounds="True">
-    <Grid x:Name="Viewport" Background="White" ClipToBounds="True">
+ <!-- 2. РАБОЧАЯ ОБЛАСТЬ (БИБЛИОТЕКА СЛЕВА + ТУЛБАР + ХОЛСТ) -->
+  <!-- 2. РАБОЧАЯ ОБЛАСТЬ (ХОЛСТ НА ВСЮ ШИРИНУ, ПАНЕЛИ ПОВЕРХ) -->
+  <Grid Grid.Row="2">
+   <!-- Слой 0: Холст занимает 100% области и не сжимается -->
+   <Border x:Name="ViewportBorder" Margin="10" BorderBrush="#D6DEE9" BorderThickness="1" CornerRadius="7" Background="White" ClipToBounds="True">
+    <Grid x:Name="Viewport" Background="White" ClipToBounds="True" DragDrop.AllowDrop="True">
      <Canvas>
       <Canvas x:Name="SchematicCanvas" Canvas.Left="0" Canvas.Top="0" Width="3000" Height="2000" Background="White"
+        DragDrop.AllowDrop="True"
         Focusable="True"
         PointerPressed="Canvas_PointerPressed"
         PointerMoved="Canvas_PointerMoved"
@@ -354,24 +286,288 @@
         PointerExited="Canvas_PointerExited"
         KeyDown="Canvas_KeyDown"/>
      </Canvas>
-    <Border x:Name="WorkAreaBadge" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="12" Padding="8,5" CornerRadius="4" Background="#F1F5F9" IsHitTestVisible="False">
-      <TextBlock x:Name="WorkAreaLabel" Text="РАБОЧЕЕ ПОЛЕ" FontSize="10" Foreground="#64748B"/>
+
+     <!-- Встроенный редактор текста прямо на схеме -->
+     <TextBox x:Name="InlineTextEditor"
+              IsVisible="False"
+              HorizontalAlignment="Left"
+              VerticalAlignment="Top"
+              AcceptsReturn="True"
+              MinWidth="90"
+              MaxWidth="280"
+              Padding="5,3"
+              FontSize="13"
+              CornerRadius="4"
+              KeyDown="InlineTextEditor_KeyDown"
+              LostFocus="InlineTextEditor_LostFocus"/>
+
+     <!-- Всплывающая подсказка КЗ -->
+     <Border x:Name="ShortCircuitCallout"
+             IsVisible="False"
+             HorizontalAlignment="Left"
+             VerticalAlignment="Top"
+             MaxWidth="310"
+             Padding="11,8"
+             CornerRadius="8"
+             Background="#FEF2F2"
+             BorderBrush="#EF4444"
+             BorderThickness="1.5"
+             BoxShadow="0 4 16 0 #55000000">
+      <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
+       <TextBlock x:Name="ShortCircuitCalloutTitle"
+                  Grid.Row="0" Grid.Column="0"
+                  Text="Короткое замыкание!"
+                  FontWeight="Bold"
+                  FontSize="12"
+                  Foreground="#DC2626"/>
+       <Button x:Name="CloseShortCircuitCalloutButton"
+               Grid.Row="0" Grid.Column="1"
+               Content="×"
+               Click="CloseShortCircuitCallout_Click"
+               Width="18" Height="18"
+               Padding="0"
+               Margin="8,-2,-2,0"
+               Background="Transparent"
+               BorderThickness="0"
+               Foreground="#991B1B"
+               FontSize="14"
+               HorizontalContentAlignment="Center"
+               VerticalContentAlignment="Center"/>
+       <TextBlock x:Name="ShortCircuitCalloutText"
+                  Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
+                  Margin="0,4,0,0"
+                  FontSize="11.5"
+                  Foreground="#7F1D1D"
+                  TextWrapping="Wrap"/>
+      </Grid>
      </Border>
     </Grid>
    </Border>
+
+   <!-- Слой 1: Библиотека и тулбар ПОВЕРХ холста слева -->
+   <StackPanel x:Name="PanelsHost"
+               Orientation="Horizontal"
+               HorizontalAlignment="Left"
+               VerticalAlignment="Stretch"
+               Margin="18,18,0,18"
+               Spacing="8">
+
+    <Border x:Name="ComponentLibraryBorder"
+            Width="205"
+            MinWidth="150"
+            MaxWidth="420"
+            CornerRadius="7"
+            Background="White"
+            BorderBrush="#D6DEE9"
+            BorderThickness="1"
+            ClipToBounds="True"
+            BoxShadow="0 4 14 0 #26000000">
+     <Grid x:Name="LibraryRootGrid" ColumnDefinitions="*,5">
+      <Grid x:Name="LibraryContentGrid" Grid.Column="0" RowDefinitions="Auto,Auto,*">
+       <Grid x:Name="LibraryHeaderGrid" Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto" Margin="8,7,2,5" Background="Transparent">
+        <TextBlock x:Name="LibraryTitleText"
+                   Grid.Column="0"
+                   Text="Библиотека компонентов"
+                   FontSize="12"
+                   FontWeight="SemiBold"
+                   VerticalAlignment="Center"
+                   TextTrimming="CharacterEllipsis"
+                   Foreground="#1E293B"/>
+        <Button x:Name="PinLibraryButton"
+                Grid.Column="1"
+                Classes="tool"
+                Width="24" Height="24"
+                Margin="0,0,2,0"
+                Click="ToggleLibraryFloating_Click"
+                ToolTip.Tip="Открепить окно">
+         <TextBlock x:Name="PinLibraryIcon" Text="📌" FontSize="11" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Button>
+        <Button x:Name="DockSideButton"
+                Grid.Column="2"
+                Classes="tool"
+                Width="24" Height="24"
+                Margin="0,0,2,0"
+                Click="ToggleLibraryDockSide_Click"
+                ToolTip.Tip="Закрепить справа">
+         <TextBlock x:Name="DockSideIcon" Text="◧" FontSize="12" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Button>
+        <Button x:Name="CollapseLibraryButton"
+                Grid.Column="3"
+                Classes="tool"
+                Width="24" Height="24"
+                Click="ToggleLibrary_Click"
+                ToolTip.Tip="Свернуть меню">
+         <TextBlock x:Name="CollapseLibraryIcon" Text="◀" FontSize="11" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Button>
+       </Grid>
+
+       <TextBox x:Name="ComponentSearchBox"
+                Classes="searchBox"
+                Grid.Row="1"
+                Watermark="Поиск компонентов..."
+                Margin="7,0,3,5"
+                Padding="6,4"
+                MinWidth="0"
+                MinHeight="28"
+                FontSize="11.5"
+                TextChanged="ComponentSearch_TextChanged">
+        <TextBox.InnerLeftContent>
+         <Path x:Name="SearchIconPath"
+               Width="12" Height="12"
+               Margin="7,0,4,0"
+               VerticalAlignment="Center"
+               Stretch="Uniform"
+               Fill="#7D838E"
+               Data="M 6.5,1 A 5.5,5.5 0 1,0 12,6.5 A 5.5,5.5 0 0,0 6.5,1 M 6.5,2.3 A 4.2,4.2 0 1,1 2.3,6.5 A 4.2,4.2 0 0,1 6.5,2.3 M 10.4,9.6 L 15,14.2 L 14.2,15 L 9.6,10.4 Z"/>
+        </TextBox.InnerLeftContent>
+        <TextBox.InnerRightContent>
+         <Button x:Name="ClearSearchButton"
+                 Width="20" Height="20"
+                 Margin="0,0,4,0"
+                 Padding="0"
+                 Background="Transparent"
+                 BorderThickness="0"
+                 Foreground="#7D838E"
+                 FontSize="11"
+                 Cursor="Hand"
+                 VerticalAlignment="Center"
+                 HorizontalAlignment="Center"
+                 HorizontalContentAlignment="Center"
+                 VerticalContentAlignment="Center"
+                 IsVisible="False"
+                 Click="ClearSearch_Click">
+          <TextBlock Text="✕" FontSize="10.5" Foreground="#7D838E" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+         </Button>
+        </TextBox.InnerRightContent>
+       </TextBox>
+
+       <ScrollViewer x:Name="LibraryScrollViewer"
+                     Grid.Row="2"
+                     HorizontalScrollBarVisibility="Disabled"
+                     VerticalScrollBarVisibility="Auto">
+        <StackPanel x:Name="LibraryCategoriesPanel"
+                    Margin="5,0,1,6"
+                    Spacing="2"
+                    HorizontalAlignment="Stretch"/>
+       </ScrollViewer>
+      </Grid>
+
+      <!-- Полоска справа для изменения ширины библиотеки -->
+      <Border x:Name="LibraryResizeHandle"
+              Grid.Column="1"
+              Width="5"
+              Background="Transparent"
+              Cursor="SizeWestEast"
+              PointerPressed="LibraryResize_PointerPressed"
+              PointerMoved="LibraryResize_PointerMoved"
+              PointerReleased="LibraryResize_PointerReleased"/>
+
+       <!-- Свёрнутое состояние: узкая вертикальная полоска с подписью -->
+       <Canvas x:Name="CollapsedLibraryBar"
+               Grid.ColumnSpan="2"
+               Width="36" Height="260"
+               HorizontalAlignment="Left"
+               VerticalAlignment="Top"
+               IsVisible="False"
+               Background="Transparent">
+        <Button x:Name="ExpandLibraryButton"
+                Classes="tool"
+                Width="26" Height="26"
+                Canvas.Left="5" Canvas.Top="6"
+                Click="ToggleLibrary_Click"
+                ToolTip.Tip="Развернуть меню">
+         <TextBlock x:Name="ExpandLibraryIcon"
+                    Text="▶" FontSize="11"
+                    Foreground="#64748B"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"/>
+        </Button>
+        <!-- Подпись повёрнута на 90° влево. В Avalonia RenderTransformOrigin задаётся
+             в процентах: "0.5,0.5" означало бы 0,5 пикселя и текст улетел бы за панель. -->
+        <TextBlock x:Name="CollapsedLibraryText"
+                   Text="Библиотека компонентов"
+                   Canvas.Left="-72" Canvas.Top="119"
+                   Width="180" Height="22"
+                   FontSize="12"
+                   FontWeight="SemiBold"
+                   Foreground="#1E293B"
+                   TextAlignment="Center"
+                   VerticalAlignment="Center"
+                   IsHitTestVisible="False"
+                   RenderTransformOrigin="50%,50%">
+          <TextBlock.RenderTransform>
+            <RotateTransform Angle="-90"/>
+          </TextBlock.RenderTransform>
+        </TextBlock>
+       </Canvas>
+     </Grid>
+    </Border>
+
+    <Border x:Name="LeftToolbarBorder"
+            Padding="4,6"
+            CornerRadius="7"
+            Background="White"
+            BorderBrush="#D6DEE9"
+            BorderThickness="1"
+            VerticalAlignment="Top"
+            BoxShadow="0 4 14 0 #26000000">
+     <StackPanel Orientation="Vertical" Spacing="4">
+      <Button x:Name="ToggleToolbarButton" Classes="tool" Click="ToggleToolbar_Click" ToolTip.Tip="Свернуть панель инструментов">
+       <TextBlock x:Name="ToggleToolbarIcon" Text="‹" FontSize="16" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Button>
+      <StackPanel x:Name="ToolbarToolsPanel" Orientation="Vertical" Spacing="4">
+       <Border Height="1" Background="#CBD5E1" Margin="4,2"/>
+       <Button x:Name="UndoToolbarButton" Classes="tool" Content="↶" FontSize="15" Click="UndoToolbar_Click" ToolTip.Tip="Отменить (Ctrl+Z)"/>
+       <Button x:Name="RotateToolbarButton" Classes="tool" Content="↻" FontSize="15" Click="RotateToolbar_Click" ToolTip.Tip="Повернуть (R)"/>
+       <Button x:Name="DeleteToolbarButton" Classes="tool" Content="✕" FontSize="13" Click="DeleteToolbar_Click" ToolTip.Tip="Удалить (Del)"/>
+       <Button x:Name="WireColorToolbarButton" Classes="tool" Click="WireColorToolbar_Click" ToolTip.Tip="Цвет провода">
+        <Ellipse x:Name="WireColorDot" Width="13" Height="13" Fill="#8B4513" Stroke="#94A3B8" StrokeThickness="1"/>
+       </Button>
+       <Border Height="1" Background="#CBD5E1" Margin="4,2"/>
+       <Button x:Name="HandToolButton" Classes="tool" Click="HandTool_Click" ToolTip.Tip="Перемещать поле (Space)">
+        <Path x:Name="HandToolIcon" Width="15" Height="15" Stretch="Uniform" Fill="#334155"
+              Data="M10,2 A1,1 0 0,1 12,2 L12,9 L13,9 A1,1 0 0,1 15,9 L15,10 L16,10 A1,1 0 0,1 18,10 L18,15 C18,19 15,22 11,22 C8,22 6,20 4,17 L2,14 A1,1 0 0,1 4,12 L7,14 L7,4 A1,1 0 0,1 9,4 L9,9 L10,9 Z"/>
+       </Button>
+       <Button x:Name="ZoomInButton" Classes="tool" Content="+" FontSize="15" Click="ZoomIn_Click" ToolTip.Tip="Приблизить"/>
+       <Button x:Name="ZoomOutButton" Classes="tool" Content="−" FontSize="15" Click="ZoomOut_Click" ToolTip.Tip="Отдалить"/>
+       <Border Height="1" Background="#CBD5E1" Margin="4,2"/>
+       <Button x:Name="TextToolButton" Classes="tool" Content="🗛" FontSize="14" Click="TextTool_Click" ToolTip.Tip="Текст"/>
+       <Button x:Name="RectToolButton" Classes="tool" Content="▭" FontSize="15" Click="RectTool_Click" ToolTip.Tip="Прямоугольник"/>
+       <Button x:Name="CircleToolButton" Classes="tool" Content="○" FontSize="15" Click="CircleTool_Click" ToolTip.Tip="Круг"/>
+       <Button x:Name="LineToolButton" Classes="tool" Content="―" FontSize="15" Click="LineTool_Click" ToolTip.Tip="Линия"/>
+      </StackPanel>
+     </StackPanel>
+    </Border>
+   </StackPanel>
   </Grid>
 
   <!-- 4. СТАТУС-БАР -->
-  <Border x:Name="StatusBar" Grid.Row="4" Background="White" BorderBrush="#D9E1EC" BorderThickness="0,1,0,0" Padding="10,3">
+  <Border x:Name="StatusBar" Grid.Row="3" Background="White" BorderBrush="#D9E1EC" BorderThickness="0,1,0,0" Padding="10,3">
    <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto">
     <TextBlock Grid.Column="0" x:Name="StatusText" Margin="0,0,12,0" Text="" Foreground="#64748B" FontSize="10" VerticalAlignment="Center"/>
     <TextBlock Grid.Column="1" x:Name="CursorCoordsText" Text="X: 0  Y: 0" Foreground="#94A3B8" FontSize="10" Margin="0,0,14,0" VerticalAlignment="Center"/>
     <TextBlock Grid.Column="2" x:Name="ZoomStatusText" Text="100%" Foreground="#94A3B8" FontSize="10" Margin="0,0,14,0" VerticalAlignment="Center"/>
-    <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5" Margin="0,0,14,0" VerticalAlignment="Center">
-      <Ellipse x:Name="SimIndicatorDot" Width="7" Height="7" Fill="#94A3B8" VerticalAlignment="Center"/>
+    <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" Margin="0,0,14,0" VerticalAlignment="Center">
+      <Grid Width="14" Height="14" VerticalAlignment="Center">
+        <Ellipse x:Name="SimIndicatorGlow"
+                 Width="14" Height="14"
+                 Fill="#22C55E"
+                 Opacity="0"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Center">
+          <Ellipse.RenderTransform>
+            <ScaleTransform ScaleX="1.0" ScaleY="1.0"/>
+          </Ellipse.RenderTransform>
+        </Ellipse>
+        <Ellipse x:Name="SimIndicatorDot"
+                 Width="7" Height="7"
+                 Fill="#94A3B8"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Center"/>
+      </Grid>
       <TextBlock x:Name="SimIndicatorText" Text="Стоп" Foreground="#94A3B8" FontSize="10" VerticalAlignment="Center"/>
     </StackPanel>
-    <TextBlock Grid.Column="4" Text="MVP 0.5.0" Foreground="#94A3B8" FontSize="10" VerticalAlignment="Center"/>
+    <TextBlock Grid.Column="4" Text="MVP 0.7.0" Foreground="#94A3B8" FontSize="10" VerticalAlignment="Center"/>
    </Grid>
   </Border>
  </Grid>

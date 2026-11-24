@@ -49,13 +49,15 @@ public static class ComponentTerminals
 
     public static IReadOnlyList<TerminalDefinition> Get(ComponentModel component)
     {
+        if (component.Kind is ComponentKind.TextLabel or ComponentKind.DrawRectangle or ComponentKind.DrawEllipse or ComponentKind.DrawLine)
+            return Array.Empty<TerminalDefinition>();
         if (component.Kind == ComponentKind.WireJunction)
             return new[] { new TerminalDefinition("J", 0, 0, "J") };
         if (component.Kind is ComponentKind.Coil or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay)
             return new[] { new TerminalDefinition("A1", 0, -30, "A1"), new TerminalDefinition("A2", 0, 30, "A2") };
         if (component.Kind is ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren)
             return new[] { new TerminalDefinition("L", 0, -30, "1"), new TerminalDefinition("R", 0, 30, "2") };
-        if (component.Kind == ComponentKind.Breaker1P)
+        if (component.Kind is ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar)
             return new[] { new TerminalDefinition("L", 0, -30, "1"), new TerminalDefinition("R", 0, 30, "2") };
         var poles = component.Kind switch
         {

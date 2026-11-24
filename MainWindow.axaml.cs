@@ -18,6 +18,11 @@ namespace CircuitForge;
 
 public partial class MainWindow : Window
 {
+    private bool _isLibraryFloating;
+    private double _libraryExpandedWidth = 205;
+    private readonly TranslateTransform _libraryFloatTransform = new(0, 0);
+    private Point? _libraryDragStartPoint;
+    private Point _libraryDragOrigin;
     private readonly DispatcherTimer _timerSimTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly ProjectFileService _files = new();
     private readonly CadSimuImportService _cadImporter = new();
@@ -26,17 +31,37 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _blinkTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly DispatcherTimer _currentFlowTimer = new() { Interval = TimeSpan.FromMilliseconds(70) };
     private double _currentDotOffset;
+    private readonly List<CurrentFlowDotVisual> _currentFlowDots = new();
     private int _currentFlowTickCount;
     private bool _blinkOn = true;
-    private readonly List<CurrentFlowDotVisual> _currentFlowDots = new();
+    private string? _stickyShortCircuitMessage;
     private readonly List<BlinkingLampVisual> _blinkingLampVisuals = new();
+    private readonly List<Shape> _shortCircuitBlinkVisuals = new();
+    private bool _shortCircuitCalloutDismissed;
     private readonly DispatcherTimer _importWarningTimer = new() { Interval = TimeSpan.FromMilliseconds(40) };
     private readonly List<Control> _importWarningVisuals = new();
     private readonly List<Ellipse> _importWarningRings = new();
+    private readonly DispatcherTimer _simPulseTimer = new() { Interval = TimeSpan.FromMilliseconds(35) };
+    private double _simPulsePhase;
     private readonly List<PaletteItem> _palette = new();
-    private Button? _activeCategoryButton;
-    private string? _activeCategory;
-    private string? _activeSubcategory;
+
+    private sealed class CategoryUiState
+    {
+        public string CategoryKey { get; init; } = "";
+        public string LocKey { get; init; } = "";
+        public bool IsExpanded { get; set; }
+        public string? SelectedSubcategoryKey { get; set; }
+    }
+
+    private readonly CategoryUiState[] _categoryStates =
+    {
+        new() { CategoryKey = "Электропитание", LocKey = "Cat_Power" },
+        new() { CategoryKey = "Автоматы", LocKey = "Cat_Breakers" },
+        new() { CategoryKey = "Контакторы и переключатели", LocKey = "Cat_Contactors" },
+        new() { CategoryKey = "Моторы", LocKey = "Cat_Motors" },
+        new() { CategoryKey = "Кнопки", LocKey = "Cat_Buttons" },
+        new() { CategoryKey = "Катушки", LocKey = "Cat_Coils" }
+    };
 
     private sealed record SubcategoryDef(string Key, string Category, string LocKey, ComponentKind IconKind);
 
@@ -96,10 +121,15 @@ public partial class MainWindow : Window
     private ProjectTab? _activeTab;
     private const int MaxUndoSteps = 100;
     private bool _dragUndoSaved;
-    private bool _darkTheme;
+    private bool _darkTheme = true;
+    private bool _isLibraryOpen = true;
+    private bool _libraryDockedRight;
+    private bool _isToolbarOpen = true;
     private ProjectDocument _project = new();
     private ComponentModel? _selected;
     private Guid? _selectedWireId;
+    private readonly HashSet<Guid> _selectedWireIds = new();
+    private Guid? _hoveredInsertWireId;
     private double _zoom = 1.0;
     private readonly ScaleTransform _zoomTransform = new(1.0, 1.0);
     private readonly TranslateTransform _panTransform = new(0, 0);
@@ -139,6 +169,25 @@ public partial class MainWindow : Window
     private readonly Dictionary<Guid, Point> _dragOrigins = new();
     private readonly Dictionary<Guid, List<Point>> _wireDragOrigins = new();
     private Guid? _movingWireId;
+    private Guid? _reconnectingWireId;
+    private Guid? _resizingLineId;
+    private Point? _firstLineStartPt;
+    private Guid? _resizingTextId;
+    private double _resizingTextStartFontSize;
+    private Point _resizingTextStartPt;
+    private Point? _drawingShapeStart;
+    private bool _lineChainActive;
+    private Point? _lineChainFirstPoint;
+    private int _resizingCornerIndex = -1; 
+    private Guid? _resizingBoxId;
+    private Point _resizingBoxAnchor;
+    private double _resizingBoxStartWidth;
+    private double _resizingBoxStartHeight;
+    private ComponentModel? _editingTextComponent;
+    private Point? _libraryResizeStart;
+    private double _libraryResizeStartWidth;
+    private bool _resizingLineStart;
+    private bool _reconnectingStartEnd;
     private int _movingWireSegment;
     private GridLayer? _gridLayer;
     private Point _wireMoveStart;
@@ -154,7 +203,7 @@ public partial class MainWindow : Window
     private static readonly (string Key, string LocKey, string Hex)[] WireColors =
     {
         ("Brown", "Wire_Color_Brown", "#8B4513"),
-        ("Black", "Wire_Color_Black", "#202124"),
+        ("Black", "Wire_Color_Black", "#000000"),
         ("Grey", "Wire_Color_Grey", "#6B7280"),
         ("Blue", "Wire_Color_Blue", "#2563EB"),
         ("GreenYellow", "Wire_Color_GreenYellow", "#65A30D"),
@@ -163,14 +212,35 @@ public partial class MainWindow : Window
 
     private static readonly (string LocKey, string Hex)[] LampGlowColors =
     {
-        ("Glow_Yellow", "#FDE047"), ("Glow_Orange", "#FB923C"),
-        ("Glow_Red", "#F87171"), ("Glow_Green", "#4ADE80")
+        ("Glow_Yellow", "#FACC15"),
+        ("Glow_Orange", "#F97316"),
+        ("Glow_Red", "#EF4444"),
+        ("Glow_Green", "#22C55E")
     };
 
     public MainWindow()
     {
         InitializeComponent();
+        ComponentLibraryBorder.RenderTransform = _libraryFloatTransform;
+        // Drag from any empty part of the floating panel (including the header),
+        // not just from the title text. Interactive controls are filtered out in the handler.
+        ComponentLibraryBorder.AddHandler(InputElement.PointerPressedEvent, LibraryHeader_PointerPressed, RoutingStrategies.Tunnel);
+        ComponentLibraryBorder.AddHandler(InputElement.PointerMovedEvent, LibraryHeader_PointerMoved, RoutingStrategies.Tunnel);
+        ComponentLibraryBorder.AddHandler(InputElement.PointerReleasedEvent, LibraryHeader_PointerReleased, RoutingStrategies.Tunnel);
         LocalizationService.LanguageChanged += ApplyLanguage;
+        _blinkTimer.Tick += (_, _) =>
+        {
+            _blinkOn = !_blinkOn;
+            if (_simulator.IsRunning && _project.Components.Any(c => c.Kind == ComponentKind.BlinkingLamp && _simulator.IsEnergized(c.Id)))
+                UpdateBlinkingLampVisuals();
+
+            if (_simulator.IsRunning && _simulator.HasShortCircuit)
+            {
+                foreach (var shape in _shortCircuitBlinkVisuals)
+                    shape.Opacity = _blinkOn ? 0.95 : 0.18;
+            }
+        };
+
         Opened += (_, _) =>
         {
             FitToWorkArea();
@@ -215,13 +285,6 @@ public partial class MainWindow : Window
             Close(); 
         };
         BuildPalette();
-        _importWarningTimer.Tick += (_, _) => UpdateImportWarningAnimation();
-        _blinkTimer.Tick += (_, _) =>
-        {
-            _blinkOn = !_blinkOn;
-            if (_simulator.IsRunning && _project.Components.Any(c => c.Kind == ComponentKind.BlinkingLamp && _simulator.IsEnergized(c.Id)))
-                UpdateBlinkingLampVisuals();
-        };
         _currentFlowTimer.Interval = TimeSpan.FromMilliseconds(60);
         _currentFlowTimer.Tick += (_, _) =>
         {
@@ -258,30 +321,258 @@ public partial class MainWindow : Window
             {
                 if (_selected is not null) RefreshSelectedStatus();
                 else StatusText.Text = _simulator.Message;
+                CheckAndNotifyShortCircuit();
                 Redraw();
             }
         };
+        _simPulseTimer.Tick += (_, _) => UpdateSimPulse();
+        _importWarningTimer.Tick += (_, _) => UpdateImportWarningAnimation();
         var viewTransform = new TransformGroup();
         viewTransform.Children.Add(_zoomTransform);
         viewTransform.Children.Add(_panTransform);
         SchematicCanvas.RenderTransform = viewTransform;
         SchematicCanvas.RenderTransformOrigin = RelativePoint.TopLeft;
         DragDrop.SetAllowDrop(Viewport, true);
+        DragDrop.SetAllowDrop(SchematicCanvas, true);
         Viewport.AddHandler(DragDrop.DragOverEvent, Canvas_DragOver);
         Viewport.AddHandler(DragDrop.DropEvent, Canvas_Drop);
         Viewport.AddHandler(DragDrop.DragLeaveEvent, Canvas_DragLeave);
+        SchematicCanvas.AddHandler(DragDrop.DragOverEvent, Canvas_DragOver);
+        SchematicCanvas.AddHandler(DragDrop.DropEvent, Canvas_Drop);
+        SchematicCanvas.AddHandler(DragDrop.DragLeaveEvent, Canvas_DragLeave);
         Viewport.AddHandler(InputElement.PointerWheelChangedEvent, Canvas_MouseWheel, RoutingStrategies.Tunnel);
         Viewport.AddHandler(InputElement.PointerPressedEvent, Canvas_MiddleMouseDown, RoutingStrategies.Tunnel);
         Viewport.AddHandler(InputElement.PointerMovedEvent, Canvas_MiddleMouseMove, RoutingStrategies.Tunnel);
         Viewport.AddHandler(InputElement.PointerReleasedEvent, Canvas_MiddleMouseUp, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, Window_PreviewKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, Window_PreviewKeyUp, RoutingStrategies.Tunnel);
+        AddHandler(InputElement.PointerPressedEvent, Window_GlobalPointerPressed, RoutingStrategies.Tunnel);
         NewProject();
         ApplyLanguage();
-        SetTheme(IsDarkTime(DateTime.Now));
+        SetTheme(true);
     }
 
+    private void Window_GlobalPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ComponentSearchBox is not null && ComponentSearchBox.IsFocused)
+        {
+            var pos = e.GetPosition(ComponentSearchBox);
+            var bounds = ComponentSearchBox.Bounds;
+            if (pos.X < 0 || pos.Y < 0 || pos.X > bounds.Width || pos.Y > bounds.Height)
+            {
+                TopLevel.GetTopLevel(this)?.FocusManager?.ClearFocus();
+            }
+        }
+    }
 
+    private void ToggleLibraryFloating_Click(object? sender, RoutedEventArgs e)
+    {
+        _isLibraryFloating = !_isLibraryFloating;
+        if (!_isLibraryFloating)
+        {
+            _libraryFloatTransform.X = 0;
+            _libraryFloatTransform.Y = 0;
+        }
+        UpdateLibraryFloatingUi();
+    }
+
+    private void TextTool_Click(object? sender, RoutedEventArgs e) =>
+        StartPlacingAnnotation(ComponentKind.TextLabel, "Заметка");
+
+    private void RectTool_Click(object? sender, RoutedEventArgs e) =>
+        StartPlacingAnnotation(ComponentKind.DrawRectangle, "");
+
+    private void CircleTool_Click(object? sender, RoutedEventArgs e) =>
+        StartPlacingAnnotation(ComponentKind.DrawEllipse, "");
+
+    private void LineTool_Click(object? sender, RoutedEventArgs e) =>
+        StartPlacingAnnotation(ComponentKind.DrawLine, "");
+
+    private void StartPlacingAnnotation(ComponentKind kind, string defaultTag)
+    {
+        if (_simulator.IsRunning)
+        {
+            StatusText.Text = L("Sim_Stop_First");
+            return;
+        }
+        DisableHandMode();
+        _wireMode = false;
+        _wireStart = null;
+        ClearLineChain();
+        _drawingShapeStart = null;
+        _placingKind = kind;
+        _placingRotation = 0;
+        _selected = null;
+        _selectedComponentIds.Clear();
+        _selectedWireId = null;
+        StatusText.Text = L("Preview_Status", L(kind switch
+        {
+            ComponentKind.TextLabel => "Tool_Text",
+            ComponentKind.DrawRectangle => "Tool_Rect",
+            ComponentKind.DrawEllipse => "Tool_Circle",
+            _ => "Tool_Line"
+        }));
+        Redraw();
+    }
+
+    private void UpdateLibraryFloatingUi()
+    {
+        if (PinLibraryIcon is not null)
+            PinLibraryIcon.Text = _isLibraryFloating ? "❐" : "📌";
+        if (PinLibraryButton is not null)
+            ToolTip.SetTip(PinLibraryButton, L(_isLibraryFloating ? "Library_Dock" : "Library_Undock"));
+        if (DockSideButton is not null)
+            DockSideButton.IsVisible = !_isLibraryFloating;
+        if (LibraryHeaderGrid is not null)
+            LibraryHeaderGrid.Cursor = new Cursor(_isLibraryFloating ? StandardCursorType.SizeAll : StandardCursorType.Arrow);
+        if (ComponentLibraryBorder is not null)
+            ComponentLibraryBorder.Cursor = new Cursor(_isLibraryFloating ? StandardCursorType.SizeAll : StandardCursorType.Arrow);
+    }
+
+    private void ToggleLibraryDockSide_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_isLibraryFloating) return;
+        _libraryDockedRight = !_libraryDockedRight;
+        _libraryDragStartPoint = null;
+        _libraryFloatTransform.X = 0;
+        _libraryFloatTransform.Y = 0;
+        UpdatePanelsDock();
+    }
+
+    private void UpdatePanelsDock()
+    {
+        if (PanelsHost is not null)
+        {
+            PanelsHost.HorizontalAlignment = _libraryDockedRight
+                ? HorizontalAlignment.Right
+                : HorizontalAlignment.Left;
+            PanelsHost.Margin = _libraryDockedRight
+                ? new Thickness(0, 18, 18, 18)
+                : new Thickness(18, 18, 0, 18);
+
+            // The library must stay at the outer edge, the small toolbar next to it.
+            var children = PanelsHost.Children;
+            children.Remove(ComponentLibraryBorder);
+            children.Remove(LeftToolbarBorder);
+            if (_libraryDockedRight)
+            {
+                children.Add(LeftToolbarBorder);
+                children.Add(ComponentLibraryBorder);
+            }
+            else
+            {
+                children.Add(ComponentLibraryBorder);
+                children.Add(LeftToolbarBorder);
+            }
+        }
+
+        if (LibraryRootGrid is not null)
+        {
+            Grid.SetColumn(LibraryContentGrid, _libraryDockedRight ? 1 : 0);
+            Grid.SetColumn(LibraryResizeHandle, _libraryDockedRight ? 0 : 1);
+            LibraryRootGrid.ColumnDefinitions[0].Width = _libraryDockedRight
+                ? new GridLength(5)
+                : new GridLength(1, GridUnitType.Star);
+            LibraryRootGrid.ColumnDefinitions[1].Width = _libraryDockedRight
+                ? new GridLength(1, GridUnitType.Star)
+                : new GridLength(5);
+        }
+
+        if (CollapsedLibraryBar is not null)
+            CollapsedLibraryBar.HorizontalAlignment = _libraryDockedRight
+                ? HorizontalAlignment.Right
+                : HorizontalAlignment.Left;
+
+        UpdateLibraryToggleUi();
+    }
+
+    private void ToggleToolbar_Click(object? sender, RoutedEventArgs e) => SetToolbarOpen(!_isToolbarOpen);
+
+    private void SetToolbarOpen(bool isOpen)
+    {
+        _isToolbarOpen = isOpen;
+        if (ToolbarToolsPanel is not null)
+            ToolbarToolsPanel.IsVisible = isOpen;
+        UpdateToolbarToggleUi();
+    }
+
+    private void UpdateToolbarToggleUi()
+    {
+        if (ToggleToolbarIcon is not null)
+            ToggleToolbarIcon.Text = _isToolbarOpen
+                ? (_libraryDockedRight ? "›" : "‹")
+                : (_libraryDockedRight ? "‹" : "›");
+        if (ToggleToolbarButton is not null)
+            ToolTip.SetTip(ToggleToolbarButton, L(_isToolbarOpen ? "Toolbar_Collapse" : "Toolbar_Expand"));
+    }
+
+    private bool IsLibraryDragSource(PointerEventArgs e)
+    {
+        // Buttons (palette items), search field, scrollbars and the resize grip keep their own
+        // interactions; every other empty area of the panel can start a float drag.
+        var source = e.Source as Control;
+        while (source is not null && !ReferenceEquals(source, ComponentLibraryBorder))
+        {
+            if (source is Button or TextBox or Avalonia.Controls.Primitives.ScrollBar ||
+                ReferenceEquals(source, LibraryResizeHandle))
+                return false;
+            source = source.Parent as Control;
+        }
+        return true;
+    }
+
+    private void LibraryHeader_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!_isLibraryFloating || !IsLibraryDragSource(e) ||
+            !e.GetCurrentPoint(ComponentLibraryBorder).Properties.IsLeftButtonPressed) return;
+        _libraryDragStartPoint = e.GetPosition(this);
+        _libraryDragOrigin = new Point(_libraryFloatTransform.X, _libraryFloatTransform.Y);
+        e.Pointer.Capture(ComponentLibraryBorder);
+        e.Handled = true;
+    }
+    private void LibraryHeader_PointerMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_isLibraryFloating || _libraryDragStartPoint is null) return;
+        var cur = e.GetPosition(this);
+        _libraryFloatTransform.X = _libraryDragOrigin.X + (cur.X - _libraryDragStartPoint.Value.X);
+        _libraryFloatTransform.Y = _libraryDragOrigin.Y + (cur.Y - _libraryDragStartPoint.Value.Y);
+        e.Handled = true;
+    }
+    private void LibraryResize_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!_isLibraryOpen || !e.GetCurrentPoint(LibraryResizeHandle).Properties.IsLeftButtonPressed) return;
+        _libraryResizeStart = e.GetPosition(this);
+        _libraryResizeStartWidth = ComponentLibraryBorder.Bounds.Width;
+        e.Pointer.Capture(LibraryResizeHandle);
+        e.Handled = true;
+    }
+
+    private void LibraryResize_PointerMoved(object? sender, PointerEventArgs e)
+    {
+        if (_libraryResizeStart is null) return;
+        var dx = e.GetPosition(this).X - _libraryResizeStart.Value.X;
+        var widthDelta = _libraryDockedRight ? -dx : dx;
+        ComponentLibraryBorder.Width = Math.Clamp(_libraryResizeStartWidth + widthDelta, 150, 420);
+        e.Handled = true;
+    }
+
+    private void LibraryResize_PointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (_libraryResizeStart is null) return;
+        _libraryResizeStart = null;
+        if (ReferenceEquals(e.Pointer.Captured, LibraryResizeHandle))
+            e.Pointer.Capture(null);
+        e.Handled = true;
+    }
+
+    private void LibraryHeader_PointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (_libraryDragStartPoint is null) return;
+        _libraryDragStartPoint = null;
+        if (ReferenceEquals(e.Pointer.Captured, ComponentLibraryBorder))
+            e.Pointer.Capture(null);
+        e.Handled = true;
+    }
     private void HandTool_Click(object? sender, RoutedEventArgs e)
     {
         _handMode = !_handMode;
@@ -317,6 +608,7 @@ public partial class MainWindow : Window
         var ratio = _zoom / oldZoom;
         var center = new Point(Viewport.Bounds.Width / 2.0, Viewport.Bounds.Height / 2.0);
 
+        UpdateShortCircuitCalloutPosition();
         _panTransform.X = center.X - (center.X - _panTransform.X) * ratio;
         _panTransform.Y = center.Y - (center.Y - _panTransform.Y) * ratio;
         _gridLayer?.SetZoom(_zoom);
@@ -359,6 +651,9 @@ public partial class MainWindow : Window
                 Tag = c.Tag,
                 X = c.X,
                 Y = c.Y,
+                CustomWidth = c.CustomWidth,
+                CustomHeight = c.CustomHeight,
+                FontSize = c.FontSize,
                 Rotation = c.Rotation,
                 Phases = c.Phases,
                 Voltage = c.Voltage,
@@ -413,6 +708,8 @@ public partial class MainWindow : Window
         _selectedWireId = null;
         _placingKind = null;
         _wireMode = false;
+        ClearLineChain();
+        _drawingShapeStart = null;
         _isPlacingPaste = true;
 
         StatusText.Text = L("Clipboard_Placing");
@@ -445,6 +742,9 @@ public partial class MainWindow : Window
                 Tag = NextTag(c.Tag),
                 X = Snap(c.X + deltaX),
                 Y = Snap(c.Y + deltaY),
+                CustomWidth = c.CustomWidth,
+                CustomHeight = c.CustomHeight,
+                FontSize = c.FontSize,
                 Rotation = c.Rotation,
                 Phases = c.Phases,
                 Voltage = c.Voltage,
@@ -706,115 +1006,17 @@ public partial class MainWindow : Window
         await dialog.ShowDialog(this);
     }
 
-    private void BuildPalette()
-    {
-        // 1. Электропитание -> Однофазное
-        AddPalette("Фаза", ComponentKind.PowerPhase, "X1");
-        AddPalette("Нейтраль", ComponentKind.PowerNeutral, "X1");
-        AddPalette("Земля", ComponentKind.PowerEarth, "X1");
-        AddPalette("Фаза и нейтраль", ComponentKind.PowerPhaseNeutral, "X1");
-        AddPalette("Фаза, нейтраль и земля", ComponentKind.PowerPhaseNeutralEarth, "X1");
-
-        // 1. Электропитание -> Трёхфазное
-        AddPalette("Три фазы", ComponentKind.PowerThreePhase, "X1");
-        AddPalette("Три фазы и земля", ComponentKind.PowerThreePhaseEarth, "X1");
-        AddPalette("Три фазы и нейтраль", ComponentKind.PowerThreePhaseNeutral, "X1");
-        AddPalette("Три фазы, нейтраль и земля", ComponentKind.PowerThreePhaseNeutralEarth, "X1");
-
-        // 1. Электропитание -> Постоянное
-        AddPalette("Плюс DC", ComponentKind.PowerPlus, "XDC1");
-        AddPalette("Минус DC", ComponentKind.PowerMinus, "XDC1");
-        AddPalette("Земля DC", ComponentKind.PowerDcEarth, "XDC1");
-
-        // 2. Автоматы -> Предохранители
-        AddPalette("Предохранитель", ComponentKind.Fuse, "FU1");
-
-        // 2. Автоматы -> Автоматы (включая термореле)
-        AddPalette("Автомат 1P", ComponentKind.Breaker1P, "QF1");
-        AddPalette("Автомат 1P+N", ComponentKind.Breaker1PN, "QF2");
-        AddPalette("Автомат 2P", ComponentKind.Breaker2P, "QF3");
-        AddPalette("Автомат 3P", ComponentKind.Breaker3P, "QF4");
-        AddPalette("Автомат 3P+N", ComponentKind.Breaker3PN, "QF5");
-        AddPalette("Тепловое реле", ComponentKind.ThermalRelay, "F2");
-
-        // 2. Автоматы -> Дифф автоматы (УЗО)
-        AddPalette("УЗО 1P+N", ComponentKind.Rcd1PN, "QFD2");
-        AddPalette("УЗО 3P+N", ComponentKind.Rcd3PN, "QFD3");
-
-        // 3. Контакторы и переключатели -> Вспомогательные контакты (NC, NO, NO+NC, CON)
-        AddPalette("Контакт NC", ComponentKind.AuxContactNC, "K1");
-        AddPalette("Контакт NO", ComponentKind.AuxContactNO, "K1");
-        AddPalette("Контакт NO+NC", ComponentKind.AuxContactNO_NC, "K1");
-        AddPalette("CON contact", ComponentKind.ConContact, "K1");
-
-        // 3. Контакторы и переключатели -> Контакты таймера
-        AddPalette("Контакт таймера вкл. NO", ComponentKind.TimerOnContactNO, "KT1");
-        AddPalette("Контакт таймера вкл. NC", ComponentKind.TimerOnContactNC, "KT1");
-        AddPalette("Контакт таймера выкл. NO", ComponentKind.TimerOffContactNO, "KT1");
-        AddPalette("Контакт таймера выкл. NC", ComponentKind.TimerOffContactNC, "KT1");
-        AddPalette("Контакт таймера вкл/выкл", ComponentKind.TimerOnOffContactNO_NC, "KT1");
-
-        // 3. Контакторы и переключатели -> Контакты термореле
-        AddPalette("Термореле NO (97-98)", ComponentKind.OverloadNO, "F1");
-        AddPalette("Термореле NC (95-96)", ComponentKind.ThermalRelayAuxNC, "F2");
-        AddPalette("Термореле NC+NO (95-96/97-98)", ComponentKind.ThermalRelayAuxNO_NC, "F2");
-
-        // 3. Контакторы и переключатели -> Контакторы
-        AddPalette("Контактор 2-полюсный", ComponentKind.Contactor2P, "KM");
-        AddPalette("Контактор 3-полюсный", ComponentKind.Contactor3P, "KM");
-        AddPalette("Контактор 4-полюсный", ComponentKind.Contactor4P, "KM");
-
-        // 4. Моторы -> Двигатели AC
-        AddPalette("Двигатель AC 3~", ComponentKind.AcMotor, "M2");
-        AddPalette("Двигатель AC 1~", ComponentKind.AcMotor1P, "M3");
-
-        // 4. Моторы -> Двигатели DC
-        AddPalette("Двигатель DC", ComponentKind.DcMotor, "M1");
-
-        // 5. Кнопки -> Кнопки
-        AddPalette("Кнопка NO", ComponentKind.PushButtonNO, "S1");
-        AddPalette("Кнопка NC", ComponentKind.PushButtonNC, "S0");
-        AddPalette("Кнопка NO+NC", ComponentKind.PushButtonNO_NC, "S1");
-        AddPalette("Кнопка CON", ComponentKind.PushButtonCon, "S1");
-
-        // 5. Кнопки -> Переключатели
-        AddPalette("Переключатель NO", ComponentKind.ToggleSwitchNO, "SA1");
-        AddPalette("Переключатель NC", ComponentKind.ToggleSwitchNC, "SA1");
-        AddPalette("Переключатель NO+NC", ComponentKind.ToggleSwitchNO_NC, "SA1");
-        AddPalette("Переключатель CON", ComponentKind.ToggleSwitchCon, "SA1");
-        AddPalette("Crossover switch", ComponentKind.CrossoverSwitch, "SA1");
-
-        // 5. Кнопки -> Концевики
-        AddPalette("Концевик NO", ComponentKind.LimitSwitchNO, "FC1");
-        AddPalette("Концевик NC", ComponentKind.LimitSwitchNC, "FC1");
-
-        // 6. Катушки -> Катушки
-        AddPalette("Катушка", ComponentKind.Coil, "K1");
-
-        // 6. Катушки -> Таймеры
-        AddPalette("Таймер задержки включения", ComponentKind.TimerOnDelay, "KT1");
-        AddPalette("Таймер задержки выключения", ComponentKind.TimerOffDelay, "KT1");
-        AddPalette("Таймер вкл/выкл", ComponentKind.TimerOnOffDelay, "KT1");
-
-        // 6. Катушки -> Лампочки
-        AddPalette("Лампа", ComponentKind.Lamp, "H1");
-        AddPalette("Лампа мигающая", ComponentKind.BlinkingLamp, "H2");
-
-        // 6. Катушки -> Звук
-        AddPalette("Звонок", ComponentKind.Bell, "HA1");
-        AddPalette("Сирена", ComponentKind.Siren, "HA2");
-    }
 
     private static string SubcategoryFor(string title) => title switch
     {
-        // 1. Электропитание
+        
         "Фаза" or "Нейтраль" or "Земля" or "Фаза и нейтраль" or "Фаза, нейтраль и земля" => "Power_1P",
         "Три фазы" or "Три фазы и земля" or "Три фазы и нейтраль" or "Три фазы, нейтраль и земля" => "Power_3P",
         "Плюс DC" or "Минус DC" or "Земля DC" => "Power_DC",
 
         // 2. Автоматы
         "Предохранитель" => "Breakers_Fuses",
-        "Автомат 1P" or "Автомат 1P+N" or "Автомат 2P" or "Автомат 3P" or "Автомат 3P+N" or "Тепловое реле" => "Breakers_Mcb",
+        "Автомат 1P" or "Автомат 1P+N" or "Автомат 2P" or "Автомат 3P" or "Автомат 3P+N" or "Автомат Unifilar" or "Тепловое реле" => "Breakers_Mcb",
         "УЗО 1P+N" or "УЗО 3P+N" => "Breakers_Rcd",
 
         // 3. Контакторы и переключатели
@@ -841,227 +1043,7 @@ public partial class MainWindow : Window
         _ => "Other"
     };
 
-private void FilterPalette(string category)
-    {
-        _activeCategory = category;
-        _activeSubcategory = null;
-        ToolboxBorder.VerticalAlignment = VerticalAlignment.Top;
-        UpdateCategoryButtonsAppearance();
 
-        SubcategoryPanel.Children.Clear();
-        var subs = Subcategories.Where(s => s.Category == category).ToArray();
-        SubcategoryRow.IsVisible = subs.Length > 0;
-        PaletteRow.IsVisible = false;
-
-        for (var i = 0; i < subs.Length; i++)
-        {
-            var sub = subs[i];
-            var icon = MiniSymbol(sub.IconKind, false);
-            if (icon is Panel iconPanel && category is "Контакторы и переключатели" or "Кнопки")
-                SetSymbolStrokeThicknessForDisplay(iconPanel, 1.4);
-
-            var btnBg = _darkTheme ? Brush("#2A2F3A") : Brushes.White;
-            var iconFg = _darkTheme ? Brush("#E2E8F0") : Brushes.Black;
-            ApplyIconForeground(icon, iconFg, btnBg);
-
-            var subBtn = new Button
-            {
-                Padding = new Thickness(6, 5, 6, 5),
-                Margin = new Thickness(2, 0, 2, 0),
-                Foreground = iconFg,
-                Tag = sub.Key,
-                Content = icon
-            };
-            subBtn.Classes.Add("pal");
-            ToolTip.SetTip(subBtn, L(sub.LocKey));
-            ToolTip.SetShowDelay(subBtn, 350);
-
-            var capturedKey = sub.Key;
-            subBtn.Click += (_, _) => SelectSubcategory(capturedKey);
-            SubcategoryPanel.Children.Add(subBtn);
-
-            if (i < subs.Length - 1)
-            {
-                SubcategoryPanel.Children.Add(new Border
-                {
-                    Width = 1,
-                    Height = 28,
-                    Background = Brush("#CBD5E1"),
-                    Margin = new Thickness(4, 0, 4, 0),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    IsHitTestVisible = false
-                });
-            }
-        }
-
-        var catKey = category switch
-        {
-            "Электропитание" => "Cat_Power",
-            "Автоматы" => "Cat_Breakers",
-            "Контакторы и переключатели" => "Cat_Contactors",
-            "Моторы" => "Cat_Motors",
-            "Кнопки" => "Cat_Buttons",
-            "Катушки" => "Cat_Coils",
-            "Реле" => "Cat_Relays",
-            _ => "Cat_Other"
-        };
-        StatusText.Text = L("Category_Status", L(catKey));
-    }
-
-    private void SelectSubcategory(string subcategoryKey)
-    {
-        _activeSubcategory = subcategoryKey;
-        SubcategoryRow.IsVisible = false;
-        PaletteRow.IsVisible = true;
-
-        foreach (var child in PalettePanel.Children.OfType<Control>())
-        {
-            if (child.Tag is string itemSubcategory)
-                child.IsVisible = itemSubcategory == subcategoryKey;
-        }
-
-        var sub = Subcategories.FirstOrDefault(s => s.Key == subcategoryKey);
-        if (sub is not null)
-            StatusText.Text = L("Category_Status", L(sub.LocKey));
-    }
-
-    private void SelectCategory(string category, object? sender)
-    {
-        _activeCategoryButton = sender as Button;
-        FilterPalette(category);
-    }
-
-    private void CategoryPower_Click(object? sender, RoutedEventArgs e) => SelectCategory("Электропитание", sender);
-    private void CategoryBreakers_Click(object? sender, RoutedEventArgs e) => SelectCategory("Автоматы", sender);
-    private void CategoryContactors_Click(object? sender, RoutedEventArgs e) => SelectCategory("Контакторы и переключатели", sender);
-    private void CategoryMotors_Click(object? sender, RoutedEventArgs e) => SelectCategory("Моторы", sender);
-    private void CategoryButtons_Click(object? sender, RoutedEventArgs e) => SelectCategory("Кнопки", sender);
-    private void CategoryCoils_Click(object? sender, RoutedEventArgs e) => SelectCategory("Катушки", sender);
-    private void CategoryRelays_Click(object? sender, RoutedEventArgs e) => SelectCategory("Реле", sender);
-
-    private void AddPalette(string title, ComponentKind? kind, string tag, bool hasSubmenu = false)
-    {
-        // Keep the palette model in sync with the visible palette buttons.
-        // Without this entry, placement calls _palette.First(...) and crashes.
-        _palette.Add(new PaletteItem(title, kind, tag, IsWire: kind is null));
-
-        var group = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Margin = new Thickness(2, 0, 4, 4),
-            Tag = SubcategoryFor(title),
-            IsVisible = false
-        };
-        var main = new Button
-        {
-            Padding = new Thickness(6, 5, 6, 5),
-            Foreground = _darkTheme ? Brush("#E2E8F0") : Brush("#1E293B"),
-            Tag = title
-        };
-        main.Classes.Add("pal");
-        ToolTip.SetTip(main, LocalizedPaletteTitle(title));
-        ToolTip.SetShowDelay(main, 350);
-        var body = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var symbol = MiniSymbol(kind, title == "Провод");
-        if (symbol is Panel symbolPanel && SubcategoryFor(title) is "Contacts_Aux" or "Contacts_Timer" or "Contacts_Thermal" or "Contacts_Contactor" or "Buttons_Push" or "Buttons_Switch" or "Buttons_Limit")
-            SetSymbolStrokeThicknessForDisplay(symbolPanel, 1.4);
-        body.Children.Add(symbol);
-        main.Content = body;
-        ApplyIconForeground(symbol, _darkTheme ? Brush("#E2E8F0") : Brush("#010101"), _darkTheme ? Brush("#2A2F3A") : Brushes.White);
-        if (kind is not null)
-        {
-            var paletteItem = _palette[^1];
-            main.AddHandler(InputElement.PointerPressedEvent, (object? _, PointerPressedEventArgs e) =>
-            {
-                if (!e.GetCurrentPoint(main).Properties.IsLeftButtonPressed) return;
-                _paletteMouseDownPoint = e.GetPosition(main);
-                _paletteDragItem = paletteItem;
-            }, RoutingStrategies.Tunnel);
-            main.AddHandler(InputElement.PointerMovedEvent, async (object? _, PointerEventArgs e) =>
-            {
-                if (_simulator.IsRunning || !e.GetCurrentPoint(main).Properties.IsLeftButtonPressed ||
-                    _paletteMouseDownPoint is not Point start || _paletteDragItem is null) return;
-                var current = e.GetPosition(main);
-                if (Math.Abs(current.X - start.X) < 4 && Math.Abs(current.Y - start.Y) < 4) return;
-                var dragItem = _paletteDragItem;
-                _paletteMouseDownPoint = null;
-                _paletteDragItem = null;
-                _dragInFlight = dragItem;
-                DisableHandMode();
-                try
-                {
-                    var data = new DataObject();
-                    data.Set("circuitforge/palette-item", dragItem.Title);
-                    await DragDrop.DoDragDrop(e, data, DragDropEffects.Copy);
-                }
-               finally
-                {
-                    _dragInFlight = null;
-                    _dragOverCanvas = false;
-                    Redraw();
-                }
-            }, RoutingStrategies.Tunnel);
-        }
-        main.Click += (_, _) =>
-        {
-            if (_simulator.IsRunning)
-            {
-                StatusText.Text = L("Sim_Stop_First");
-                return;
-            }
-            DisableHandMode();
-            _wireMode = title == "Провод";
-            _wireStart = null;
-            _placingKind = _wireMode ? null : kind;
-            _placingRotation = kind is not null && ComponentTerminals.IsPowerMarker(kind.Value) ? 90 : 0;
-            _selected = null;
-            _selectedComponentIds.Clear();
-            _selectedWireId = null;
-            if (kind == ComponentKind.AcSupply)
-            {
-                _pendingAcPhases = 1;
-                _pendingAcVoltage = 230;
-            }
-            StatusText.Text = _wireMode
-                ? L("Wire_Mode_Status", CurrentWireColorLabel())
-                : L("Preview_Status", LocalizedPaletteTitle(title));
-            Redraw();
-        };
-        group.Children.Add(main);
-
-        if (hasSubmenu)
-        {
-            var arrow = new Button
-            {
-                Content = "▾", Padding = new Thickness(5, 4, 5, 4),
-                Background = Brush("#F1F5F9"), Foreground = Brush("#334155"),
-                BorderBrush = Brush("#CBD5E1"), BorderThickness = new Thickness(1)
-            };
-            ToolTip.SetTip(arrow, title == "Провод" ? L("Wire_Color") : L("Ac_Source_Tip"));
-            arrow.Click += (_, _) =>
-            {
-                var menu = title == "Провод" ? BuildWireColorMenu(arrow) : BuildAcSourceMenu(arrow);
-                menu.Open(arrow);
-            };
-            group.Children.Add(arrow);
-        }
-        PalettePanel.Children.Add(group);
-    }
-
-    private void AddPaletteSeparator(string category)
-    {
-        PalettePanel.Children.Add(new Border
-        {
-            Width = 1,
-            Height = 28,
-            Background = Brush("#CBD5E1"),
-            Margin = new Thickness(6, 0, 6, 4),
-            VerticalAlignment = VerticalAlignment.Center,
-            Tag = category,
-            IsVisible = false,
-            IsHitTestVisible = false
-        });
-    }
 
     private ContextMenu BuildWireColorMenu(Control target)
     {
@@ -1083,16 +1065,15 @@ private void FilterPalette(string category)
             {
                 _selectedWireColorKey = color.Key;
                 WireColorDot.Fill = Brush(WireColorHex(_selectedWireColorKey));
-                var selectedWireId = selectedWireIdAtOpen ?? _selectedWireId;
-                var selectedWire = selectedWireId is Guid id
-                    ? _project.Wires.FirstOrDefault(w => w.Id == id)
-                    : null;
-                if (selectedWire is not null && !_simulator.IsRunning)
+
+                if (_selectedWireIds.Count > 0 && !_simulator.IsRunning)
                 {
-                    if (!string.Equals(selectedWire.ColorKey, color.Key, StringComparison.OrdinalIgnoreCase))
+                    var targets = _project.Wires.Where(w => _selectedWireIds.Contains(w.Id)).ToList();
+                    if (targets.Any(w => !string.Equals(w.ColorKey, color.Key, StringComparison.OrdinalIgnoreCase)))
                     {
                         PushUndoState();
-                        selectedWire.ColorKey = color.Key;
+                        foreach (var w in targets)
+                            w.ColorKey = color.Key;
                     }
                     StatusText.Text = L("Wire_Selected_Color_Changed", colorName);
                 }
@@ -1100,9 +1081,6 @@ private void FilterPalette(string category)
                 {
                     StatusText.Text = L("Wire_New_Color", colorName);
                 }
-                _selectedWireId = null;
-                _selected = null;
-                _selectedComponentIds.Clear();
                 Redraw();
             };
             menu.Items.Add(item);
@@ -1135,6 +1113,8 @@ private void FilterPalette(string category)
             _pendingAcVoltage = voltage;
             _wireMode = false;
             _wireStart = null;
+            ClearLineChain();
+            _drawingShapeStart = null;
             _placingKind = ComponentKind.AcSupply;
             _placingRotation = 0;
             _selected = null;
@@ -1155,22 +1135,26 @@ private void FilterPalette(string category)
             RenderTransformOrigin = RelativePoint.TopLeft
         };
 
+        // Верхний провод и кружок
+        AddLine(glyph, 13.0, 0, 13.0, 4.5, p, 1.3);
+        glyph.Children.Add(new Ellipse { Width = 3.2, Height = 3.2, Stroke = p, StrokeThickness = 1.2, Fill = Brushes.Transparent });
+        Canvas.SetLeft(glyph.Children[^1], 11.4); Canvas.SetTop(glyph.Children[^1], 4.5);
+
+        // Открытый нож
+        AddLine(glyph, 6.5, 4.5, 13.0, 13.5, p, 1.3);
+
         if (isNeutral)
         {
-            // Полюс нейтрали (N) — ровный контакт без расцепителя
-            AddLine(glyph, 13.0, -2, 13.0, 8, p, 1.4);
-            AddLine(glyph, 5.0, 11.6, 13.0, 16.0, p, 1.4);
-            AddLine(glyph, 13.0, 16.2, 13.0, 25.2, p, 1.4);
+            AddLine(glyph, 13.0, 13.5, 13.0, 26, p, 1.3);
         }
         else
         {
-            // Фазный полюс с тепловым/магнитным расцепителем
-            AddLine(glyph, 13.5, -4, 13.5, 4, p, 1.4);
-            AddLine(glyph, 11, 2, 16, 9, p, 1.4);
-            AddLine(glyph, 16, 2, 11, 9, p, 1.4);
-            AddLine(glyph, 11, 10, 16, 10, p, 1.4);
-            AddLine(glyph, 5.0, 11.6, 13.0, 16.0, p, 1.4);
-            AddLine(glyph, 13.0, 16.2, 13.0, 25.2, p, 1.4);
+            // Две камеры (тепловая и магнитная)
+            AddLine(glyph, 13.0, 13.5, 13.0, 15, p, 1.3);
+            glyph.Children.Add(new Rectangle { Width = 10, Height = 9, Stroke = p, StrokeThickness = 1.1, Fill = Brushes.Transparent });
+            Canvas.SetLeft(glyph.Children[^1], 8); Canvas.SetTop(glyph.Children[^1], 15);
+            AddLine(glyph, 8, 19.5, 18, 19.5, p, 1.0);
+            AddLine(glyph, 13.0, 24, 13.0, 26, p, 1.3);
         }
 
         Canvas.SetLeft(glyph, x);
@@ -1192,7 +1176,7 @@ private void FilterPalette(string category)
         {
             Width = kind switch
             {
-                ComponentKind.Breaker1P => 22,
+                ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar => 22,
                 ComponentKind.Breaker1PN or ComponentKind.Breaker2P => 33,
                 ComponentKind.Breaker3P => 44,
                 ComponentKind.Breaker3PN => 55,
@@ -1626,12 +1610,12 @@ private void FilterPalette(string category)
                 Canvas.SetLeft(c.Children[^1], 11); Canvas.SetTop(c.Children[^1], 4);
             }
         }
-        else if (kind is ComponentKind.Breaker1P or ComponentKind.Breaker1PN
+        else if (kind is ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN
             or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN)
         {
             var poles = kind switch
             {
-                ComponentKind.Breaker1P => new[] { false },
+                ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar => new[] { false },
                 ComponentKind.Breaker1PN => new[] { false, true },
                 ComponentKind.Breaker2P => new[] { false, false },
                 ComponentKind.Breaker3P => new[] { false, false, false },
@@ -1772,6 +1756,14 @@ private void FilterPalette(string category)
 
     private void StopSimulationInternal()
     {
+        _stickyShortCircuitMessage = null;
+        _shortCircuitCalloutDismissed = false;
+        if (ShortCircuitCallout is not null) ShortCircuitCallout.IsVisible = false;
+        _stickyShortCircuitMessage = null;
+        _shortCircuitCalloutDismissed = false;
+        if (ShortCircuitCallout is not null) ShortCircuitCallout.IsVisible = false;
+        _shortCircuitCalloutDismissed = false;
+        if (ShortCircuitCallout is not null) ShortCircuitCallout.IsVisible = false;
         if (!_simulator.IsRunning) return;
         if (_pressedButtonId is Guid id) _simulator.SetButtonsByTag(id, false, _project);
         _pressedButtonId = null;
@@ -1803,8 +1795,11 @@ private void FilterPalette(string category)
         StopSimulationInternal();
         SaveCurrentTabState();
 
+        _selectedWireIds.Clear();
         _selected = null; _selectedComponentIds.Clear(); _selectedWireId = null;
         _wireStart = null; _wireWaypoints.Clear(); _hoverTerminal = null;
+        ClearLineChain();
+        _drawingShapeStart = null;
         _placingKind = null; _wireMode = false; _dragging = false; _selectingArea = false;
         _dragOrigins.Clear(); _wireDragOrigins.Clear(); _pressedButtonId = null;
         ClearTerminalBatch();
@@ -1904,15 +1899,16 @@ private void FilterPalette(string category)
 
         foreach (var tab in _tabs)
         {
+            
             var isActive = tab == _activeTab;
             var showCloseButton = !hideCloseOnSingle; // Во всех других случаях крестик отображается
 
             var bg = isActive
-                ? (_darkTheme ? Brush("#1E293B") : Brush("#FFFFFF"))
-                : (_darkTheme ? Brush("#262626") : Brush("#EDF2F7"));
+                ? (_darkTheme ? Brush("#2E3440") : Brush("#FFFFFF"))
+                : (_darkTheme ? Brush("#252932") : Brush("#EDF2F7"));
             var border = isActive
                 ? (_darkTheme ? Brush("#3B82F6") : Brush("#2563EB"))
-                : (_darkTheme ? Brush("#404040") : Brush("#CBD5E1"));
+                : (_darkTheme ? Brush("#353B48") : Brush("#CBD5E1"));
             var fg = isActive
                 ? (_darkTheme ? Brush("#F8FAFC") : Brush("#1E40AF"))
                 : (_darkTheme ? Brush("#CBD5E1") : Brush("#64748B"));
@@ -1989,6 +1985,111 @@ private void FilterPalette(string category)
         }
     }
 
+    private void ToggleLibrary_Click(object? sender, RoutedEventArgs e)
+    {
+        SetLibraryOpen(!_isLibraryOpen);
+    }
+
+    private void CollapseLibrary_Click(object? sender, RoutedEventArgs e)
+    {
+        SetLibraryOpen(!_isLibraryOpen);
+    }
+
+    private void UpdateCollapsedLibraryText()
+    {
+        if (CollapsedLibraryText is null) return;
+        CollapsedLibraryText.Text = L("Library_Title");
+        CollapsedLibraryText.Foreground = _darkTheme ? Brush("#F8FAFC") : Brush("#1E293B");
+    }
+
+    private void SetLibraryOpen(bool isOpen)
+    {
+        if (PinLibraryButton is not null) PinLibraryButton.IsVisible = isOpen;
+        _isLibraryOpen = isOpen;
+
+        if (ComponentLibraryBorder is not null)
+        {
+            // В свёрнутом виде повёрнутая подпись выходит за пределы узкой рамки —
+            // не обрезаем её, иначе текст полностью исчезает.
+            ComponentLibraryBorder.ClipToBounds = isOpen;
+            if (isOpen)
+            {
+                ComponentLibraryBorder.MinWidth = 150;
+                ComponentLibraryBorder.Width = _libraryExpandedWidth;
+            }
+            else
+            {
+                if (ComponentLibraryBorder.Width >= 150)
+                    _libraryExpandedWidth = ComponentLibraryBorder.Width;
+                ComponentLibraryBorder.MinWidth = 0;
+                ComponentLibraryBorder.Width = 36;
+            }
+
+            if (isOpen)
+            {
+                ComponentLibraryBorder.VerticalAlignment = VerticalAlignment.Stretch;
+                ComponentLibraryBorder.Height = double.NaN;
+            }
+            else
+            {
+                // Короткая вертикальная полоска у верхнего левого края.
+                ComponentLibraryBorder.VerticalAlignment = VerticalAlignment.Top;
+                ComponentLibraryBorder.Height = 260;
+
+                // Свёрнутая панель возвращается к текущему краю дока (левому или правому),
+                // даже если её перед этим откреили и переместили в центр экрана.
+                _libraryDragStartPoint = null;
+                _isLibraryFloating = false;
+                _libraryFloatTransform.X = 0;
+                _libraryFloatTransform.Y = 0;
+                UpdateLibraryFloatingUi();
+            }
+        }
+
+        if (LibraryHeaderGrid is not null)
+            LibraryHeaderGrid.Margin = isOpen ? new Thickness(8, 7, 6, 5) : new Thickness(3, 4, 3, 4);
+
+        if (LibraryHeaderGrid is not null)
+            LibraryHeaderGrid.IsVisible = isOpen;
+        if (LibraryTitleText is not null)
+            LibraryTitleText.IsVisible = isOpen;
+        if (LibraryResizeHandle is not null)
+            LibraryResizeHandle.IsVisible = isOpen;
+        if (CollapsedLibraryBar is not null)
+            CollapsedLibraryBar.IsVisible = !isOpen;
+
+        if (ComponentSearchBox is not null)
+            ComponentSearchBox.IsVisible = isOpen;
+
+        if (LibraryScrollViewer is not null)
+            LibraryScrollViewer.IsVisible = isOpen;
+
+        UpdateLibraryToggleUi();
+    }
+
+    private void UpdateLibraryToggleUi()
+    {
+        if (CollapseLibraryIcon is not null)
+            CollapseLibraryIcon.Text = _isLibraryOpen
+                ? (_libraryDockedRight ? "▶" : "◀")
+                : (_libraryDockedRight ? "◀" : "▶");
+
+        if (CollapseLibraryButton is not null)
+        {
+            var tip = _isLibraryOpen ? $"{L("Library_Collapse")} (Ctrl+B)" : $"{L("Library_Expand")} (Ctrl+B)";
+            ToolTip.SetTip(CollapseLibraryButton, tip);
+        }
+        if (ExpandLibraryButton is not null)
+            ToolTip.SetTip(ExpandLibraryButton, $"{L("Library_Expand")} (Ctrl+B)");
+
+        if (DockSideIcon is not null)
+            DockSideIcon.Text = _libraryDockedRight ? "◨" : "◧";
+        if (DockSideButton is not null)
+            ToolTip.SetTip(DockSideButton, L(_libraryDockedRight ? "Library_DockLeft" : "Library_DockRight"));
+
+        UpdateToolbarToggleUi();
+    }
+
     private void UndoToolbar_Click(object? sender, RoutedEventArgs e)
     {
         if (!_simulator.IsRunning) UndoLastAction();
@@ -2012,8 +2113,85 @@ private void FilterPalette(string category)
             BuildWireColorMenu(target).Open(target);
     }
 
+    private void CloseShortCircuitCallout_Click(object? sender, RoutedEventArgs e)
+    {
+        _shortCircuitCalloutDismissed = true;
+        if (ShortCircuitCallout is not null)
+            ShortCircuitCallout.IsVisible = false;
+    }
+
+    private void UpdateShortCircuitCalloutPosition()
+    {
+        if (ShortCircuitCallout is null || !ShortCircuitCallout.IsVisible) return;
+
+        Point worldPt;
+        if (_simulator.ShortCircuitPoints.Count > 0)
+            worldPt = new Point(_simulator.ShortCircuitPoints[0].X, _simulator.ShortCircuitPoints[0].Y);
+        else if (_simulator.ShortCircuitComponentIds.FirstOrDefault() is Guid compId &&
+                 _project.Components.FirstOrDefault(c => c.Id == compId) is { } faultComp)
+            worldPt = new Point(faultComp.X, faultComp.Y);
+        else
+            worldPt = new Point(200, 200);
+
+        var vx = worldPt.X * _zoom + _panTransform.X + 18;
+        var vy = worldPt.Y * _zoom + _panTransform.Y - 24;
+
+        var maxX = Math.Max(12, Viewport.Bounds.Width - 325);
+        var maxY = Math.Max(12, Viewport.Bounds.Height - 95);
+        ShortCircuitCallout.Margin = new Thickness(
+            Math.Clamp(vx, 12, maxX),
+            Math.Clamp(vy, 12, maxY),
+            0, 0);
+    }
+
+    private void CheckAndNotifyShortCircuit()
+    {
+        if (ShortCircuitCallout is null) return;
+
+        // Если произошло КЗ — фиксируем сообщение и держим подсказку открытой
+        if (_simulator.IsRunning && _simulator.HasShortCircuit)
+        {
+            _stickyShortCircuitMessage = string.IsNullOrWhiteSpace(_simulator.ShortCircuitDetails)
+                ? _simulator.Message
+                : _simulator.ShortCircuitDetails;
+            _shortCircuitCalloutDismissed = false;
+        }
+
+        // Подсказка скрывается только если пользователь нажал '×' или остановил симуляцию
+        if (!_simulator.IsRunning || _shortCircuitCalloutDismissed || string.IsNullOrEmpty(_stickyShortCircuitMessage))
+        {
+            ShortCircuitCallout.IsVisible = false;
+            return;
+        }
+
+        ShortCircuitCalloutTitle.Text = L("Short_Circuit_Title");
+        ShortCircuitCalloutText.Text = _stickyShortCircuitMessage;
+
+        if (_darkTheme)
+        {
+            ShortCircuitCallout.Background = Brush("#2B1618");
+            ShortCircuitCallout.BorderBrush = Brush("#EF4444");
+            ShortCircuitCalloutTitle.Foreground = Brush("#FCA5A5");
+            ShortCircuitCalloutText.Foreground = Brush("#FECACA");
+            CloseShortCircuitCalloutButton.Foreground = Brush("#FCA5A5");
+        }
+        else
+        {
+            ShortCircuitCallout.Background = Brush("#FEF2F2");
+            ShortCircuitCallout.BorderBrush = Brush("#EF4444");
+            ShortCircuitCalloutTitle.Foreground = Brush("#DC2626");
+            ShortCircuitCalloutText.Foreground = Brush("#7F1D1D");
+            CloseShortCircuitCalloutButton.Foreground = Brush("#991B1B");
+        }
+
+        ShortCircuitCallout.IsVisible = true;
+        UpdateShortCircuitCalloutPosition();
+    }
+
+    
     private void NewProject()
     {
+        
         StopSimulationInternal();
         SaveCameraState();
         SaveCurrentTabState();
@@ -2022,6 +2200,7 @@ private void FilterPalette(string category)
         var tab = new ProjectTab { Project = doc, FilePath = null };
         _tabs.Add(tab);
 
+        _selectedWireIds.Clear();
         _activeTab = null;
         SwitchToTab(tab);
         StatusText.Text = L("Ready_Status");
@@ -2066,6 +2245,7 @@ private void FilterPalette(string category)
             return;
         }
 
+        UpdateShortCircuitCalloutPosition();
         var current = e.GetPosition(Viewport);
         _panTransform.X += current.X - _panLastPoint.X;
         _panTransform.Y += current.Y - _panLastPoint.Y;
@@ -2092,10 +2272,12 @@ private void FilterPalette(string category)
         if (e.Delta.Y == 0) return;
         var oldZoom = _zoom;
         var p = e.GetPosition(Viewport);
-        _zoom = Math.Clamp(_zoom * (e.Delta.Y > 0 ? 1.1 : 1.0 / 1.1), 0.35, 3.0);
+        // Шаг 1.15 вместо 1.1 — зум работает быстро и отзывчиво
+        var zoomFactor = e.Delta.Y > 0 ? 1.15 : (1.0 / 1.15);
+        _zoom = Math.Clamp(_zoom * zoomFactor, 0.35, 3.0);
         var ratio = _zoom / oldZoom;
 
-        // Keep the point under the cursor stationary while scaling.
+        UpdateShortCircuitCalloutPosition();
         _gridLayer?.SetZoom(_zoom);
         _panTransform.X = p.X - (p.X - _panTransform.X) * ratio;
         _panTransform.Y = p.Y - (p.Y - _panTransform.Y) * ratio;
@@ -2103,7 +2285,6 @@ private void FilterPalette(string category)
         _zoomTransform.ScaleY = _zoom;
         Redraw();
         ZoomStatusText.Text = $"{Math.Round(_zoom * 100)}%";
-        SaveCameraState();
 
         _showingZoomStatus = true;
         StatusText.Text = $"{L("Zoom_Status")} {Math.Round(_zoom * 100)}%.";
@@ -2120,6 +2301,9 @@ private void FilterPalette(string category)
 
     private void Canvas_DragLeave(object? sender, DragEventArgs e)
     {
+        _dragOverCanvas = false;
+        _hoveredInsertWireId = null;
+        Redraw();
         if (!_dragOverCanvas) return;
         _dragOverCanvas = false;
         Redraw();
@@ -2127,7 +2311,10 @@ private void FilterPalette(string category)
 
     private void Canvas_DragOver(object? sender, DragEventArgs e)
     {
-        var canDrop = !_simulator.IsRunning && _dragInFlight is not null;
+        var item = _dragInFlight ?? (e.Data.Get("circuitforge/palette-item") is string title
+            ? _palette.FirstOrDefault(x => x.Title == title)
+            : null);
+        var canDrop = !_simulator.IsRunning && item is not null;
         e.DragEffects = canDrop ? DragDropEffects.Copy : DragDropEffects.None;
 
         if (canDrop)
@@ -2137,8 +2324,15 @@ private void FilterPalette(string category)
                 (point.X - _panTransform.X) / _zoom,
                 (point.Y - _panTransform.Y) / _zoom);
 
+            var prevHoverWire = _hoveredInsertWireId;
+            var insertHit = item!.Kind is ComponentKind k
+                ? FindWireForInlineInsert(k, worldPos, ComponentTerminals.IsPowerMarker(k) ? 90 : 0)
+                : null;
+            _hoveredInsertWireId = insertHit?.Wire.Id;
+
             var snappedChanged = Snap(worldPos.X) != Snap(_cursorPosition.X) ||
                                  Snap(worldPos.Y) != Snap(_cursorPosition.Y) ||
+                                 prevHoverWire != _hoveredInsertWireId ||
                                  !_dragOverCanvas;
             _cursorPosition = worldPos;
             _dragOverCanvas = true;
@@ -2153,7 +2347,10 @@ private void FilterPalette(string category)
     {
         DisableHandMode();
         _dragOverCanvas = false;
-        var item = _dragInFlight;
+        _hoveredInsertWireId = null;
+        var item = _dragInFlight ?? (e.Data.Get("circuitforge/palette-item") is string title
+            ? _palette.FirstOrDefault(x => x.Title == title)
+            : null);
         if (_simulator.IsRunning || item is null || item.Kind is not ComponentKind kind)
             return;
 
@@ -2161,29 +2358,40 @@ private void FilterPalette(string category)
         var worldPosition = new Point(
             (point.X - _panTransform.X) / _zoom,
             (point.Y - _panTransform.Y) / _zoom);
+
+        var defaultRot = ComponentTerminals.IsPowerMarker(kind) ? 90 : 0;
+        var insertHit = FindWireForInlineInsert(kind, worldPosition, defaultRot);
+
         PushUndoState();
         var component = new ComponentModel
         {
             Kind = kind,
             Tag = GetPlacementTag(kind, item.DefaultTag),
-            X = Snap(worldPosition.X),
-            Y = Snap(worldPosition.Y),
-            Rotation = ComponentTerminals.IsPowerMarker(kind) ? 90 : 0,
+            X = insertHit?.SnapX ?? Snap(worldPosition.X),
+            Y = insertHit?.SnapY ?? Snap(worldPosition.Y),
+            Rotation = insertHit?.Rotation ?? defaultRot,
             Phases = 1,
             Voltage = 230
         };
         _project.Components.Add(component);
+        if (insertHit is { } hit)
+            SplitWireWithComponent(hit.Wire, hit.SegmentIndex, hit.Path, component);
+
         _placingKind = null;
         _wireMode = false;
         _wireStart = null;
         _wireWaypoints.Clear();
+        ClearLineChain();
+        _drawingShapeStart = null;
         _selected = component;
         _selectedComponentIds.Clear();
         _selectedComponentIds.Add(component.Id);
         _selectedWireId = null;
         RefreshSelectedStatus();
         Redraw();
-        StatusText.Text = L("Placed_Single", component.Tag);
+        StatusText.Text = insertHit is not null
+            ? L("Wire_Split_Inserted", component.Tag)
+            : L("Placed_Single", component.Tag);
         e.Handled = true;
     }
 
@@ -2227,6 +2435,167 @@ private void FilterPalette(string category)
         if (dx == 0 && dy == 0) return Len(p - a);
         var t = Math.Clamp(((p.X - a.X) * dx + (p.Y - a.Y) * dy) / (dx * dx + dy * dy), 0, 1);
         return Len(p - new Point(a.X + t * dx, a.Y + t * dy));
+    }
+
+private static bool IsInlineTwoTerminalKind(ComponentKind kind)
+    {
+        if (ComponentTerminals.IsPowerMarker(kind) ||
+            kind is ComponentKind.WireJunction or ComponentKind.AcMotor1P)
+            return false;
+
+        var temp = new ComponentModel { Kind = kind };
+        return ComponentTerminals.Get(temp).Count == 2;
+    }
+
+    private (WireModel Wire, int SegmentIndex, IReadOnlyList<Point> Path, double SnapX, double SnapY, int Rotation)?
+        FindWireForInlineInsert(ComponentKind kind, Point cursor, int currentRotation)
+    {
+        if (!IsInlineTwoTerminalKind(kind)) return null;
+
+        var probe = new ComponentModel { Kind = kind, Rotation = 0 };
+        var terms = ComponentTerminals.Get(probe);
+        if (terms.Count != 2) return null;
+
+        var isNaturallyVertical = Math.Abs(terms[0].OffsetY - terms[1].OffsetY) >= Math.Abs(terms[0].OffsetX - terms[1].OffsetX);
+        var tolerance = Math.Clamp(18.0 / _zoom, 10.0, 26.0);
+
+        WireModel? bestWire = null;
+        int bestSeg = 0;
+        IReadOnlyList<Point>? bestPath = null;
+        double bestDist = tolerance;
+        double bestX = Snap(cursor.X), bestY = Snap(cursor.Y);
+        int bestRot = currentRotation;
+
+        foreach (var wire in _project.Wires.AsEnumerable().Reverse())
+        {
+            var aComp = _project.Components.FirstOrDefault(c => c.Id == wire.StartComponentId);
+            var bComp = _project.Components.FirstOrDefault(c => c.Id == wire.EndComponentId);
+            if (aComp is null || bComp is null) continue;
+
+            var path = BuildWirePath(
+                TerminalPosition(aComp, wire.StartTerminalId),
+                TerminalPosition(bComp, wire.EndTerminalId),
+                wire.Waypoints?.Select(p => new Point(p.X, p.Y)));
+
+            for (var i = 0; i < path.Count - 1; i++)
+            {
+                var p1 = path[i];
+                var p2 = path[i + 1];
+                var d = DistanceToSegment(cursor, p1, p2);
+                if (d > bestDist) continue;
+
+                var isSegHorizontal = Math.Abs(p1.Y - p2.Y) <= Math.Abs(p1.X - p2.X);
+                bestDist = d;
+                bestWire = wire;
+                bestSeg = i;
+                bestPath = path;
+
+                if (isSegHorizontal)
+                {
+                    bestX = Math.Clamp(Snap(cursor.X), Math.Min(p1.X, p2.X), Math.Max(p1.X, p2.X));
+                    bestY = p1.Y;
+                    bestRot = isNaturallyVertical
+                        ? (currentRotation % 180 != 0 ? currentRotation : 90)
+                        : (currentRotation % 180 == 0 ? currentRotation : 0);
+                }
+                else
+                {
+                    bestX = p1.X;
+                    bestY = Math.Clamp(Snap(cursor.Y), Math.Min(p1.Y, p2.Y), Math.Max(p1.Y, p2.Y));
+                    bestRot = isNaturallyVertical
+                        ? (currentRotation % 180 == 0 ? currentRotation : 0)
+                        : (currentRotation % 180 != 0 ? currentRotation : 90);
+                }
+            }
+        }
+
+        return bestWire is not null && bestPath is not null
+            ? (bestWire, bestSeg, bestPath, bestX, bestY, bestRot)
+            : null;
+    }
+
+private (WireModel Wire, int SegmentIndex, IReadOnlyList<Point> Path, ComponentModel Ghost)? GetActiveInlinePreview()
+    {
+        if (_simulator.IsRunning || _hoveredInsertWireId is null) return null;
+
+        if (_dragging && _dragOrigins.Count == 1)
+        {
+            var moved = _project.Components.FirstOrDefault(c => _dragOrigins.ContainsKey(c.Id));
+            if (moved is not null)
+            {
+                var hit = FindWireForInlineInsert(moved.Kind, new Point(moved.X, moved.Y), moved.Rotation);
+                if (hit is { } h && h.Wire.Id == _hoveredInsertWireId)
+                    return (h.Wire, h.SegmentIndex, h.Path, moved);
+            }
+        }
+
+        var previewKind = _placingKind ?? (_dragOverCanvas ? _dragInFlight?.Kind : null);
+        if (previewKind is ComponentKind pk)
+        {
+            var baseRot = _placingKind is not null
+                ? _placingRotation
+                : (ComponentTerminals.IsPowerMarker(pk) ? 90 : 0);
+            var hit = FindWireForInlineInsert(pk, _cursorPosition, baseRot);
+            if (hit is { } h && h.Wire.Id == _hoveredInsertWireId)
+            {
+                var ghost = new ComponentModel
+                {
+                    Kind = pk,
+                    Tag = "?",
+                    X = h.SnapX,
+                    Y = h.SnapY,
+                    Rotation = h.Rotation
+                };
+                return (h.Wire, h.SegmentIndex, h.Path, ghost);
+            }
+        }
+
+        return null;
+    }
+    private void SplitWireWithComponent(WireModel wire, int segmentIndex, IReadOnlyList<Point> path, ComponentModel comp)
+    {
+        var terms = ComponentTerminals.Get(comp);
+        if (terms.Count != 2) return;
+
+        var termA = terms[0];
+        var termB = terms[1];
+        var posA = TerminalPosition(comp, termA.Id);
+        var posB = TerminalPosition(comp, termB.Id);
+
+        var p1 = path[segmentIndex];
+        var p2 = path[segmentIndex + 1];
+        var segVecX = p2.X - p1.X;
+        var segVecY = p2.Y - p1.Y;
+        var termVecX = posB.X - posA.X;
+        var termVecY = posB.Y - posA.Y;
+
+        if (segVecX * termVecX + segVecY * termVecY < 0)
+            (termA, termB) = (termB, termA);
+
+        var firstWaypoints = path.Skip(1).Take(segmentIndex)
+            .Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList();
+        var secondWaypoints = path.Skip(segmentIndex + 1).Take(Math.Max(0, path.Count - segmentIndex - 2))
+            .Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList();
+
+        _project.Wires.Remove(wire);
+        _project.Wires.Add(new WireModel
+        {
+            StartComponentId = wire.StartComponentId,
+            StartTerminalId = wire.StartTerminalId,
+            EndComponentId = comp.Id,
+            EndTerminalId = termA.Id,
+            ColorKey = wire.ColorKey,
+            Waypoints = firstWaypoints
+        });
+        _project.Wires.Add(new WireModel
+        {
+            StartComponentId = comp.Id,
+            StartTerminalId = termB.Id,
+            EndComponentId = wire.EndComponentId,
+            EndTerminalId = wire.EndTerminalId,
+            ColorKey = wire.ColorKey,
+            Waypoints = secondWaypoints
+        });
     }
 
     private void ConnectWireToWire(Guid targetWireId, Point cursor)
@@ -2338,10 +2707,118 @@ private void FilterPalette(string category)
         else if (kind == PointerUpdateKind.RightButtonPressed) Canvas_RightDown(e);
     }
 
+    private void BeginInlineTextEdit(ComponentModel note)
+    {
+        _editingTextComponent = note;
+        var vx = note.X * _zoom + _panTransform.X;
+        var vy = note.Y * _zoom + _panTransform.Y;
+
+        InlineTextEditor.Margin = new Thickness(Math.Max(5, vx - 10), Math.Max(5, vy - 14), 0, 0);
+        InlineTextEditor.Text = string.IsNullOrWhiteSpace(note.Tag) ? "Текст..." : note.Tag;
+        InlineTextEditor.Background = _darkTheme ? Brush("#1E242E") : Brushes.White;
+        InlineTextEditor.Foreground = _darkTheme ? Brushes.White : Brushes.Black;
+        InlineTextEditor.BorderBrush = Brush("#2563EB");
+        InlineTextEditor.IsVisible = true;
+        Redraw();
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            InlineTextEditor.Focus();
+            InlineTextEditor.SelectAll();
+        }, DispatcherPriority.Input);
+    }
+
+    private void CommitInlineTextEdit(bool save)
+    {
+        if (_editingTextComponent is not { } note)
+        {
+            InlineTextEditor.IsVisible = false;
+            return;
+        }
+
+        _editingTextComponent = null;
+        InlineTextEditor.IsVisible = false;
+
+        if (save)
+        {
+            var newText = InlineTextEditor.Text?.Trim() ?? "";
+            if (string.IsNullOrEmpty(newText))
+                newText = "Текст...";
+
+            if (note.Tag != newText)
+            {
+                PushUndoState();
+                note.Tag = newText;
+            }
+        }
+        Redraw();
+    }
+
+    private void InlineTextEditor_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (InlineTextEditor.IsVisible) CommitInlineTextEdit(true);
+        if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+        {
+            CommitInlineTextEdit(true);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            CommitInlineTextEdit(false);
+            e.Handled = true;
+        }
+    }
+
+    private void InlineTextEditor_LostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (InlineTextEditor.IsVisible)
+            CommitInlineTextEdit(true);
+    }
+
+    private async void EditTextNoteDialog(ComponentModel note)
+    {
+        var editor = new Window
+        {
+            Title = L("Tool_Text"), Width = 340, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, CanResize = false
+        };
+        var panel = new StackPanel { Margin = new Thickness(14), Spacing = 8 };
+        var input = new TextBox { Text = note.Tag, AcceptsReturn = true, MinHeight = 65, TextWrapping = TextWrapping.Wrap };
+        var save = new Button { Content = L("Save_Action"), IsDefault = true, Width = 90, HorizontalAlignment = HorizontalAlignment.Right, HorizontalContentAlignment = HorizontalAlignment.Center };
+        save.Click += (_, _) =>
+        {
+            PushUndoState();
+            note.Tag = string.IsNullOrWhiteSpace(input.Text) ? "Текст..." : input.Text.Trim();
+            Redraw();
+            editor.Close(true);
+        };
+        panel.Children.Add(new TextBlock { Text = L("Edit_Note_Prompt") });
+        panel.Children.Add(input);
+        panel.Children.Add(save);
+        editor.Content = panel;
+        editor.Opened += (_, _) => { input.Focus(); input.SelectAll(); };
+        await editor.ShowDialog(this);
+    }
+
     private void Canvas_LeftDown(PointerPressedEventArgs e)
     {
         SchematicCanvas.Focus();
         _cursorPosition = GetWorldPosition(e);
+
+        // Если редактировался текст и кликнули мимо — сохраняем
+        if (InlineTextEditor.IsVisible)
+        {
+            CommitInlineTextEdit(true);
+        }
+
+        // Двойной клик по тексту — редактирование прямо на месте!
+        if (!_simulator.IsRunning && e.ClickCount == 2 && HitComponent(_cursorPosition) is { Kind: ComponentKind.TextLabel } textNote)
+        {
+            EditTextNoteDialog(textNote);
+            e.Handled = true;
+            return;
+        }
+
         if (_handMode || _spacePanning)
         {
             _panning = true;
@@ -2351,12 +2828,15 @@ private void FilterPalette(string category)
             e.Handled = true;
             return;
         }
+
         if (_isPlacingPaste)
         {
             CommitPastedPlacement(_cursorPosition);
             e.Handled = true;
             return;
         }
+
+        // Двойной клик по таймерам и тегам
         if (!_simulator.IsRunning && e.ClickCount == 2 && HitComponent(_cursorPosition) is { } timerComp &&
             timerComp.Kind is ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay)
         {
@@ -2365,7 +2845,7 @@ private void FilterPalette(string category)
             return;
         }
         if (!_simulator.IsRunning && e.ClickCount == 2 && HitComponent(_cursorPosition) is { } breaker &&
-            breaker.Kind is ComponentKind.Coil or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay or 
+            breaker.Kind is ComponentKind.Coil or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay or 
             ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P or ComponentKind.PushButtonNO or ComponentKind.PushButtonNC or ComponentKind.PushButtonNO_NC or ComponentKind.PushButtonCon or ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC or ComponentKind.ToggleSwitchNO_NC or 
             ComponentKind.ToggleSwitchCon or ComponentKind.CrossoverSwitch or ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC or ComponentKind.ConContact or ComponentKind.OverloadNC or ComponentKind.OverloadNO or ComponentKind.ThermalRelayAuxNC or ComponentKind.ThermalRelayAuxNO_NC or 
             ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC or ComponentKind.TimerOnOffContactNO_NC or ComponentKind.Fuse or ComponentKind.Bell or ComponentKind.Siren)
@@ -2375,123 +2855,296 @@ private void FilterPalette(string category)
             return;
         }
 
-        // Wire mode: terminal click completes the wire, blank-space click locks a bend.
-        if (_wireMode)
+        // Wire drawing: start on terminal click, lock corners on empty click, finish on terminal click.
+        if (_simulator.IsRunning is false)
         {
-            var terminal = FindNearestTerminal(_cursorPosition, Math.Clamp(8 / _zoom, 3.5, 12));
-            if (terminal is null)
+            var terminalHit = FindNearestTerminal(_cursorPosition, Math.Clamp(10.0 / _zoom, 5.0, 14.0));
+            if (_wireMode && _wireStart is not null)
             {
-                if (_wireStart is null)
+                if (terminalHit is TerminalRef target &&
+                    !(target.ComponentId == _wireStart.Value.ComponentId && target.TerminalId == _wireStart.Value.TerminalId))
                 {
-                    StatusText.Text = L("Wire_Pick_Start");
-                    return;
+                    var a = _project.Components.FirstOrDefault(c => c.Id == _wireStart.Value.ComponentId);
+                    var b = _project.Components.FirstOrDefault(c => c.Id == target.ComponentId);
+                    if (a is not null && b is not null)
+                    {
+                        PushUndoState();
+                        var startPt = TerminalPosition(a, _wireStart.Value.TerminalId);
+                        var endPt = TerminalPosition(b, target.TerminalId);
+                        var path = _wireWaypoints.Count > 0
+                            ? BuildWirePath(startPt, endPt, _wireWaypoints)
+                            : BuildWirePathAvoidingElements(startPt, endPt, a.Id, b.Id);
+                        _project.Wires.Add(new WireModel
+                        {
+                            StartComponentId = a.Id,
+                            StartTerminalId = _wireStart.Value.TerminalId,
+                            EndComponentId = b.Id,
+                            EndTerminalId = target.TerminalId,
+                            ColorKey = _selectedWireColorKey,
+                            Waypoints = path.Skip(1).Take(Math.Max(0, path.Count - 2)).Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList()
+                        });
+                        _wireStart = null;
+                        _wireMode = false;
+                        _wireWaypoints.Clear();
+                        _hoverTerminal = null;
+                        StatusText.Text = L("Wire_Routed");
+                        Redraw();
+                        e.Handled = true;
+                        return;
+                    }
                 }
 
-                if (HitWire(_cursorPosition) is Guid targetWireId)
+                if (terminalHit is null)
                 {
-                    ConnectWireToWire(targetWireId, _cursorPosition);
+                    var wireHit = HitWire(_cursorPosition);
+                    if (wireHit is Guid hitWireId && _wireStart is not null)
+                    {
+                        ConnectWireToWire(hitWireId, _cursorPosition);
+                        Redraw();
+                        e.Handled = true;
+                        return;
+                    }
+
+                    LockWireCorner(_cursorPosition);
                     Redraw();
+                    e.Handled = true;
                     return;
                 }
-
-                LockWireCorner(_cursorPosition);
-                StatusText.Text = L("Wire_Corner_Locked");
+            }
+            else if (_placingKind is null && terminalHit is TerminalRef startTerminal)
+            {
+                _wireWaypoints.Clear();
+                _wireStart = startTerminal;
+                _wireMode = true;
+                _placingKind = null;
+                var startComponent = _project.Components.FirstOrDefault(c => c.Id == startTerminal.ComponentId);
+                StatusText.Text = startComponent is null
+                    ? L("Wire_Mode_Status", CurrentWireColorLabel())
+                    : $"{startComponent.Tag}.{TerminalLabel(startComponent, startTerminal.TerminalId)}";
                 Redraw();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        // Режим рисования фигур (AutoCAD стиль: точка 1 -> точка 2).
+        // Линия продолжается цепочкой от последней точки до замыкания на первую или до отмены.
+        if (_placingKind is ComponentKind.DrawLine or ComponentKind.DrawRectangle or ComponentKind.DrawEllipse)
+        {
+            var snapped = new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+            if (_drawingShapeStart is null)
+            {
+                _drawingShapeStart = snapped;
+                CaptureCanvas();
+                Redraw();
+                e.Handled = true;
                 return;
             }
 
-            if (_wireStart is null)
+            if (_lineChainActive && _lineChainFirstPoint is Point firstChainPoint &&
+                Len(snapped - firstChainPoint) <= Math.Clamp(12.0 / _zoom, 6.0, 18.0) &&
+                Len(snapped - _drawingShapeStart.Value) >= 4)
             {
-                _wireWaypoints.Clear();
-                _wireStart = terminal;
-                var startComponent = _project.Components.First(c => c.Id == terminal.Value.ComponentId);
-                StatusText.Text = L("Wire_Start_Selected", startComponent.Tag, TerminalLabel(startComponent, terminal.Value.TerminalId));
-            }
-            else if (_wireStart.Value.ComponentId == terminal.Value.ComponentId &&
-                     _wireStart.Value.TerminalId == terminal.Value.TerminalId)
-            {
-                StatusText.Text = L("Wire_Pick_Other");
+                FinishDrawingShape(firstChainPoint);
+                ClearLineChain();
+                _drawingShapeStart = null;
+                _placingKind = null;
+                ReleaseCapture();
+                StatusText.Text = L("Placed_Single", L("Tool_Line"));
+                Redraw();
+                e.Handled = true;
                 return;
             }
-            else
-            {
-                var startComponent = _project.Components.FirstOrDefault(c => c.Id == _wireStart.Value.ComponentId);
-                var endComponent = _project.Components.FirstOrDefault(c => c.Id == terminal.Value.ComponentId);
-                if (startComponent is null || endComponent is null)
-                {
-                    CancelTool();
-                    return;
-                }
 
-                var wireStartPoint = TerminalPosition(startComponent, _wireStart.Value.TerminalId);
-                var wireEndPoint = TerminalPosition(endComponent, terminal.Value.TerminalId);
-                var finalPath = BuildWirePath(wireStartPoint, wireEndPoint, _wireWaypoints);
-                var storedWaypoints = finalPath.Skip(1).Take(Math.Max(0, finalPath.Count - 2))
-                    .Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList();
-
-                PushUndoState();
-                _project.Wires.Add(new WireModel
-                {
-                    StartComponentId = _wireStart.Value.ComponentId,
-                    StartTerminalId = _wireStart.Value.TerminalId,
-                    EndComponentId = terminal.Value.ComponentId,
-                    EndTerminalId = terminal.Value.TerminalId,
-                    ColorKey = _selectedWireColorKey,
-                    Waypoints = storedWaypoints
-                });
-
-                _wireStart = null;
-                _wireWaypoints.Clear();
-                _wireMode = false;
-                StatusText.Text = L("Wire_Connected_Color", CurrentWireColorLabel().ToLowerInvariant());
-            }
-            Redraw();
+            FinishDrawingShape(snapped);
+            e.Handled = true;
             return;
         }
 
-        // Clicking a terminal starts a wire even when the wire tool was not selected first.
-        var terminalHit = FindNearestTerminal(_cursorPosition, Math.Clamp(8 / _zoom, 3.5, 12));
-        if (_placingKind is null && !_simulator.IsRunning && terminalHit is not null)
+        // Создание текста прямо под курсором
+        if (_placingKind == ComponentKind.TextLabel)
         {
-            _terminalPressPosition = _cursorPosition;
-            HandleTerminalBatchClick((terminalHit.Value.ComponentId, terminalHit.Value.TerminalId));
-            Redraw();
-            return;
-        }
-
-        if (_placingKind is not null)
-        {
-            var kind = _placingKind.Value;
-            var item = _palette.First(x => x.Kind == kind);
-            var c = new ComponentModel
-            {
-                Kind = kind, Tag = GetPlacementTag(kind, item.DefaultTag),
-                X = Snap(_cursorPosition.X), Y = Snap(_cursorPosition.Y),
-                Rotation = _placingRotation,
-                Phases = kind == ComponentKind.AcSupply ? _pendingAcPhases : 1,
-                Voltage = kind == ComponentKind.AcSupply ? _pendingAcVoltage : 230
-            };
             PushUndoState();
-            _project.Components.Add(c);
-            _selected = c;
+            var note = new ComponentModel
+            {
+                Kind = ComponentKind.TextLabel,
+                Tag = "Текст...",
+                X = Snap(_cursorPosition.X),
+                Y = Snap(_cursorPosition.Y)
+            };
+            _project.Components.Add(note);
+            _placingKind = null;
+            _selected = note;
             _selectedComponentIds.Clear();
-            _selectedComponentIds.Add(c.Id);
+            _selectedComponentIds.Add(note.Id);
+            Redraw();
+            EditTextNoteDialog(note);
+            e.Handled = true;
+            return;
+        }
+
+        // Размещение элемента схемы из библиотеки по клику
+        if (_placingKind is ComponentKind placingKind)
+        {
+            var item = _palette.FirstOrDefault(x => x.Kind == placingKind);
+            var defaultTag = item?.DefaultTag ?? placingKind.ToString();
+            var insertHit = FindWireForInlineInsert(placingKind, _cursorPosition, _placingRotation);
+
+            PushUndoState();
+            var component = new ComponentModel
+            {
+                Kind = placingKind,
+                Tag = GetPlacementTag(placingKind, defaultTag),
+                X = insertHit?.SnapX ?? Snap(_cursorPosition.X),
+                Y = insertHit?.SnapY ?? Snap(_cursorPosition.Y),
+                Rotation = insertHit?.Rotation ?? _placingRotation,
+                Phases = placingKind == ComponentKind.AcSupply ? _pendingAcPhases : 1,
+                Voltage = placingKind == ComponentKind.AcSupply ? _pendingAcVoltage : 230
+            };
+            _project.Components.Add(component);
+            if (insertHit is { } wireSplitHit)
+                SplitWireWithComponent(wireSplitHit.Wire, wireSplitHit.SegmentIndex, wireSplitHit.Path, component);
+
+            _placingKind = null;
+            _hoveredInsertWireId = null;
+            _wireMode = false;
+            _wireStart = null;
+            _wireWaypoints.Clear();
+            ClearLineChain();
+            _drawingShapeStart = null;
+            _selected = component;
+            _selectedComponentIds.Clear();
+            _selectedComponentIds.Add(component.Id);
+            _selectedWireId = null;
             RefreshSelectedStatus();
             Redraw();
-            StatusText.Text = L("Placed_Active", c.Tag);
+            StatusText.Text = insertHit is not null
+                ? L("Wire_Split_Inserted", component.Tag)
+                : L("Placed_Single", component.Tag);
+            e.Handled = true;
             return;
+        }
+
+        // Размер текста меняется за один маркер в правом нижнем углу
+        if (!_simulator.IsRunning && _selected is { Kind: ComponentKind.TextLabel } selectedText)
+        {
+            var tol = Math.Clamp(12.0 / _zoom, 6.0, 18.0);
+            if (Len(_cursorPosition - GetTextResizeHandle(selectedText)) <= tol)
+            {
+                PushUndoState();
+                _resizingTextId = selectedText.Id;
+                _resizingTextStartFontSize = selectedText.FontSize > 0 ? selectedText.FontSize : 13;
+                _resizingTextStartPt = _cursorPosition;
+                CaptureCanvas();
+                Redraw();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (!_simulator.IsRunning && _selected is { Kind: ComponentKind.DrawRectangle } selectedRect)
+        {
+            var bw = selectedRect.CustomWidth > 0 ? selectedRect.CustomWidth : 80;
+            var bh = selectedRect.CustomHeight > 0 ? selectedRect.CustomHeight : 50;
+            var corners = new[]
+            {
+                new Point(selectedRect.X - bw / 2.0, selectedRect.Y - bh / 2.0),
+                new Point(selectedRect.X + bw / 2.0, selectedRect.Y - bh / 2.0),
+                new Point(selectedRect.X + bw / 2.0, selectedRect.Y + bh / 2.0),
+                new Point(selectedRect.X - bw / 2.0, selectedRect.Y + bh / 2.0)
+            };
+            var tol = Math.Clamp(12.0 / _zoom, 6.0, 18.0);
+            for (var ci = 0; ci < 4; ci++)
+            {
+                if (Len(_cursorPosition - corners[ci]) <= tol)
+                {
+                    PushUndoState();
+                    _resizingBoxId = selectedRect.Id;
+                    _resizingCornerIndex = ci;
+                    _resizingBoxAnchor = corners[(ci + 2) % 4];
+                    CaptureCanvas();
+                    Redraw();
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
+        if (!_simulator.IsRunning && _selected is { Kind: ComponentKind.DrawEllipse } selectedEllipse)
+        {
+            var ew = selectedEllipse.CustomWidth > 0 ? selectedEllipse.CustomWidth : 70;
+            var eh = selectedEllipse.CustomHeight > 0 ? selectedEllipse.CustomHeight : 50;
+            var pts = new[]
+            {
+                new Point(selectedEllipse.X, selectedEllipse.Y),            // 0: центр — перемещение
+                new Point(selectedEllipse.X + ew / 2.0, selectedEllipse.Y)  // 1: масштаб (пропорционально)
+            };
+            var tol = Math.Clamp(12.0 / _zoom, 6.0, 18.0);
+            for (var pi = 0; pi < pts.Length; pi++)
+            {
+                if (Len(_cursorPosition - pts[pi]) <= tol)
+                {
+                    PushUndoState();
+                    _resizingBoxId = selectedEllipse.Id;
+                    _resizingCornerIndex = 10 + pi; // 10=перемещение, 11=масштаб
+                    _resizingBoxStartWidth = ew;
+                    _resizingBoxStartHeight = eh;
+                    CaptureCanvas();
+                    Redraw();
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
+        // Проверка изменения размера линии за концы
+        if (!_simulator.IsRunning && _selected is { Kind: ComponentKind.DrawLine } selectedLine)
+        {
+            var (ls, le) = GetDrawLineEndpoints(selectedLine);
+            var tol = Math.Clamp(12.0 / _zoom, 6.0, 18.0);
+            var ds = Len(_cursorPosition - ls);
+            var de = Len(_cursorPosition - le);
+            if (ds <= tol || de <= tol)
+            {
+                PushUndoState();
+                _resizingLineId = selectedLine.Id;
+                _resizingLineStart = ds <= de;
+                CaptureCanvas();
+                Redraw();
+                e.Handled = true;
+                return;
+            }
         }
 
         var wireSegmentHit = HitWireSegment(_cursorPosition);
         if (!_simulator.IsRunning && wireSegmentHit is { } segmentHit)
         {
-            _selectedWireId = segmentHit.WireId;
+            var shiftWire = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
             _selected = null;
             _selectedComponentIds.Clear();
+
+            if (shiftWire)
+            {
+                if (!_selectedWireIds.Add(segmentHit.WireId))
+                    _selectedWireIds.Remove(segmentHit.WireId);
+                _selectedWireId = _selectedWireIds.LastOrDefault();
+                if (_selectedWireIds.Count == 0) _selectedWireId = null;
+                Redraw();
+                return;
+            }
+
+            _selectedWireId = null;
+            _selectedWireIds.Clear();
+            _selectedWireIds.Add(segmentHit.WireId);
+            _selectedWireId = segmentHit.WireId;
+
             var wire = _project.Wires.First(w => w.Id == segmentHit.WireId);
             var start = _project.Components.First(c => c.Id == wire.StartComponentId);
             var end = _project.Components.First(c => c.Id == wire.EndComponentId);
-            _wireMoveOriginalPath = BuildWirePath(TerminalPosition(start, wire.StartTerminalId), TerminalPosition(end, wire.EndTerminalId), wire.Waypoints?.Select(p => new Point(p.X, p.Y)));
+            var sp = TerminalPosition(start, wire.StartTerminalId);
+            var ep = TerminalPosition(end, wire.EndTerminalId);
+
+            _wireMoveOriginalPath = BuildWirePath(sp, ep, wire.Waypoints?.Select(p => new Point(p.X, p.Y)));
             _movingWireId = wire.Id; _movingWireSegment = segmentHit.Segment; _wireMoveStart = _cursorPosition;
             CaptureCanvas();
             StatusText.Text = L("Wire_Edit_Segment");
@@ -2508,6 +3161,7 @@ private void FilterPalette(string category)
             return;
         }
 
+        _selectedWireIds.Clear();
         _selectedWireId = null;
         if (hit is null)
         {
@@ -2560,6 +3214,62 @@ private void FilterPalette(string category)
         CaptureCanvas();
         RefreshSelectedStatus();
         Redraw();
+    }
+
+    private void FinishDrawingShape(Point endPt)
+    {
+        if (_drawingShapeStart is not Point startPt || _placingKind is not ComponentKind kind) return;
+
+        var dist = Len(endPt - startPt);
+        if (dist < 4) return;
+
+        var shape = new ComponentModel { Kind = kind, Tag = "" };
+        if (kind == ComponentKind.DrawLine)
+        {
+            shape.X = (startPt.X + endPt.X) / 2.0;
+            shape.Y = (startPt.Y + endPt.Y) / 2.0;
+            shape.CustomWidth = dist;
+            shape.Rotation = (int)Math.Round(Math.Atan2(endPt.Y - startPt.Y, endPt.X - startPt.X) * 180.0 / Math.PI);
+        }
+        else
+        {
+            shape.X = (startPt.X + endPt.X) / 2.0;
+            shape.Y = (startPt.Y + endPt.Y) / 2.0;
+            shape.CustomWidth = Math.Max(15, Math.Abs(endPt.X - startPt.X));
+            shape.CustomHeight = Math.Max(15, Math.Abs(endPt.Y - startPt.Y));
+        }
+
+        PushUndoState();
+        _project.Components.Add(shape);
+
+        if (kind == ComponentKind.DrawLine)
+        {
+            // Цепочка: новая линия начинается от конечной точки предыдущей и следует за курсором,
+            // пока не замкнётся на первую точку или не будет отменена (Esc / ПКМ).
+            if (!_lineChainActive)
+            {
+                _lineChainActive = true;
+                _lineChainFirstPoint = startPt;
+            }
+            _drawingShapeStart = endPt;
+            CaptureCanvas();
+        }
+        else
+        {
+            // Прямоугольник, круг и текст фиксируются сразу и не привязываются к курсору.
+            ClearLineChain();
+            _drawingShapeStart = null;
+            _placingKind = null;
+            ReleaseCapture();
+        }
+
+        _selected = shape;
+        _selectedComponentIds.Clear();
+        _selectedComponentIds.Add(shape.Id);
+        Redraw();
+        StatusText.Text = kind == ComponentKind.DrawLine && _lineChainActive
+            ? L("Tool_Line_Continue")
+            : L("Placed_Single", FriendlyName(kind));
     }
 private async void EditTimerComponent(ComponentModel timer)
     {
@@ -2704,7 +3414,7 @@ private async void EditTimerComponent(ComponentModel timer)
             break;
             case ComponentKind.CircuitBreaker:
             case ComponentKind.DifferentialBreaker:
-            case ComponentKind.Breaker1P: case ComponentKind.Breaker1PN: case ComponentKind.Breaker2P:
+            case ComponentKind.Breaker1P: case ComponentKind.Breaker1PN: case ComponentKind.Breaker2P: case ComponentKind.BreakerUnifilar:
             case ComponentKind.Breaker3P: case ComponentKind.Breaker3PN: case ComponentKind.Rcd1PN:
             case ComponentKind.Rcd3PN:
                 _simulator.ToggleProtectiveGroup(c.Id, _project);
@@ -2743,6 +3453,7 @@ private async void EditTimerComponent(ComponentModel timer)
                 StatusText.Text = $"{c.Tag}: {_simulator.GetState(c.Id)}";
                 break;
         }
+        CheckAndNotifyShortCircuit();
         Redraw();
     }
 
@@ -2752,62 +3463,94 @@ private async void EditTimerComponent(ComponentModel timer)
         _cursorPosition = GetWorldPosition(e);
         CursorCoordsText.Text = $"X: {Snap(_cursorPosition.X):0}  Y: {Snap(_cursorPosition.Y):0}";
 
-        if (!_simulator.IsRunning && IsLeft(e) && _movingWireId is Guid movingWire && _wireMoveOriginalPath is { Count: > 1 } originalPath)
+        // Переподключение провода
+        if (!_simulator.IsRunning && IsLeft(e) && _reconnectingWireId is not null)
         {
-            if (!_wireMoveUndoSaved && Len(_cursorPosition - _wireMoveStart) > 1)
-            {
-                PushUndoState();
-                _wireMoveUndoSaved = true;
-            }
-            var route = originalPath.ToList();
-            var i = Math.Clamp(_movingWireSegment, 0, route.Count - 2);
-            var a = originalPath[i]; var b = originalPath[i + 1];
-            var horizontal = Math.Abs(a.Y - b.Y) <= Math.Abs(a.X - b.X);
-            var coordinate = Snap(horizontal ? originalPath[i].Y + _cursorPosition.Y - _wireMoveStart.Y : originalPath[i].X + _cursorPosition.X - _wireMoveStart.X);
-            if (route.Count == 2)
-            {
-                route = horizontal
-                    ? new List<Point> { originalPath[0], new(originalPath[0].X, coordinate), new(originalPath[1].X, coordinate), originalPath[1] }
-                    : new List<Point> { originalPath[0], new(coordinate, originalPath[0].Y), new(coordinate, originalPath[1].Y), originalPath[1] };
-            }
-            else if (horizontal && i == 0)
-            {
-                route[1] = new Point(route[1].X, coordinate); route.Insert(1, new Point(route[0].X, coordinate));
-            }
-            else if (horizontal && i == route.Count - 2)
-            {
-                route[^2] = new Point(route[^2].X, coordinate); route.Insert(route.Count - 1, new Point(route[^1].X, coordinate));
-            }
-            else if (horizontal) { route[i] = new Point(route[i].X, coordinate); route[i + 1] = new Point(route[i + 1].X, coordinate); }
-            else if (i == 0)
-            {
-                route[1] = new Point(coordinate, route[1].Y); route.Insert(1, new Point(coordinate, route[0].Y));
-            }
-            else if (i == route.Count - 2)
-            {
-                route[^2] = new Point(coordinate, route[^2].Y); route.Insert(route.Count - 1, new Point(coordinate, route[^1].Y));
-            }
-            else { route[i] = new Point(coordinate, route[i].Y); route[i + 1] = new Point(coordinate, route[i + 1].Y); }
-            for (var j = route.Count - 2; j > 0; j--)
-                if ((Math.Abs(route[j - 1].X - route[j].X) < 0.5 && Math.Abs(route[j].X - route[j + 1].X) < 0.5) ||
-                    (Math.Abs(route[j - 1].Y - route[j].Y) < 0.5 && Math.Abs(route[j].Y - route[j + 1].Y) < 0.5)) route.RemoveAt(j);
-            var wire = _project.Wires.FirstOrDefault(w => w.Id == movingWire);
-            if (wire is not null) wire.Waypoints = route.Skip(1).Take(Math.Max(0, route.Count - 2)).Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList();
+            _hoverTerminal = FindNearestTerminal(_cursorPosition, Math.Clamp(10.0 / _zoom, 5.0, 14.0));
             Redraw();
             return;
         }
 
-        if (!_simulator.IsRunning && IsLeft(e) && _wireStart is null && _terminalBatchSource.Count == 1 &&
-            _terminalPressPosition is Point press && Len(_cursorPosition - press) > Math.Max(8, 8 / _zoom))
+        // Изменение размера текста
+        if (!_simulator.IsRunning && IsLeft(e) && _resizingTextId is Guid textId)
         {
-            var source = _terminalBatchSource[0];
-            _wireStart = new TerminalRef(source.ComponentId, source.TerminalId);
-            _wireMode = true;
-            _terminalBatchSource.Clear();
-            _terminalBatchSourceComponent = null;
-            _terminalPressPosition = null;
+            var note = _project.Components.FirstOrDefault(c => c.Id == textId);
+            if (note is not null)
+            {
+                var deltaX = _cursorPosition.X - _resizingTextStartPt.X;
+                note.FontSize = Math.Clamp(_resizingTextStartFontSize + deltaX * 0.12, 6, 96);
+                Redraw();
+            }
+            return;
         }
 
+        // Изменение размера линии
+        if (!_simulator.IsRunning && IsLeft(e) && _resizingLineId is Guid lineId)
+        {
+            var line = _project.Components.FirstOrDefault(c => c.Id == lineId);
+            if (line is not null)
+            {
+                var (ls, le) = GetDrawLineEndpoints(line);
+                var fixedPt = _resizingLineStart ? le : ls;
+                var movedPt = new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+                var dist = Len(movedPt - fixedPt);
+                if (dist >= 10)
+                {
+                    line.X = (fixedPt.X + movedPt.X) / 2.0;
+                    line.Y = (fixedPt.Y + movedPt.Y) / 2.0;
+                    line.CustomWidth = dist;
+                    var p1 = _resizingLineStart ? movedPt : fixedPt;
+                    var p2 = _resizingLineStart ? fixedPt : movedPt;
+                    line.Rotation = (int)Math.Round(Math.Atan2(p2.Y - p1.Y, p2.X - p1.X) * 180.0 / Math.PI);
+                }
+                Redraw();
+            }
+            return;
+        }
+
+        // Изменение размера прямоугольника/эллипса
+        if (!_simulator.IsRunning && IsLeft(e) && _resizingBoxId is Guid boxId)
+        {
+            var box = _project.Components.FirstOrDefault(c => c.Id == boxId);
+            if (box is not null)
+            {
+                var cur = new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+                if (box.Kind == ComponentKind.DrawEllipse)
+                {
+                    if (_resizingCornerIndex == 10) // Центр -> перемещаем круг
+                    {
+                        box.X = cur.X;
+                        box.Y = cur.Y;
+                    }
+                    else if (_resizingCornerIndex == 11) // Единственная ручка масштаба: ширина и высота вместе
+                    {
+                        var startWidth = _resizingBoxStartWidth > 0 ? _resizingBoxStartWidth : 70;
+                        var startHeight = _resizingBoxStartHeight > 0 ? _resizingBoxStartHeight : 50;
+                        var scale = Math.Max(0.15, Math.Abs(cur.X - box.X) * 2.0 / startWidth);
+                        box.CustomWidth = Math.Max(15, startWidth * scale);
+                        box.CustomHeight = Math.Max(15, startHeight * scale);
+                    }
+                }
+                else // Прямоугольник
+                {
+                    box.CustomWidth = Math.Max(10, Math.Abs(cur.X - _resizingBoxAnchor.X));
+                    box.CustomHeight = Math.Max(10, Math.Abs(cur.Y - _resizingBoxAnchor.Y));
+                    box.X = (_resizingBoxAnchor.X + cur.X) / 2.0;
+                    box.Y = (_resizingBoxAnchor.Y + cur.Y) / 2.0;
+                }
+                Redraw();
+            }
+            return;
+        }
+
+        // Динамическое растягивание фигуры за курсором при рисовании
+        if (_drawingShapeStart is not null)
+        {
+            Redraw();
+            return;
+        }
+
+        // Рамка выделения зоны (ТЕПЕРЬ РАБОТАЕТ БЕЗОТКАЗНО!)
         if (_selectingArea && !_simulator.IsRunning && IsLeft(e))
         {
             _selectionCurrent = _cursorPosition;
@@ -2849,6 +3592,23 @@ private async void EditTimerComponent(ComponentModel timer)
                     };
                 }).ToList();
             }
+            if (_dragOrigins.Count == 1)
+            {
+                var moved = _project.Components.FirstOrDefault(c => _dragOrigins.ContainsKey(c.Id));
+                if (moved is not null && !_project.Wires.Any(w => w.StartComponentId == moved.Id || w.EndComponentId == moved.Id))
+                {
+                    var insertHit = FindWireForInlineInsert(moved.Kind, new Point(moved.X, moved.Y), moved.Rotation);
+                    _hoveredInsertWireId = insertHit?.Wire.Id;
+                    if (insertHit is { } hit)
+                    {
+                        moved.X = hit.SnapX;
+                        moved.Y = hit.SnapY;
+                        moved.Rotation = hit.Rotation;
+                    }
+                }
+                else _hoveredInsertWireId = null;
+            }
+            else _hoveredInsertWireId = null;
             Redraw();
             return;
         }
@@ -2857,11 +3617,13 @@ private async void EditTimerComponent(ComponentModel timer)
         _hoverTerminal = !_simulator.IsRunning
             ? FindNearestTerminal(_cursorPosition, Math.Clamp(8 / _zoom, 3.5, 12))
             : null;
+        var prevInsertWire = _hoveredInsertWireId;
+        _hoveredInsertWireId = !_simulator.IsRunning && _placingKind is ComponentKind pk
+            ? FindWireForInlineInsert(pk, _cursorPosition, _placingRotation)?.Wire.Id
+            : null;
 
-        // Перерисовываем только если реально что-то изменилось:
-        // идёт перетаскивание, режим вставки/провода или изменилась подсвеченная клемма
         if (_dragging || _selectingArea || _movingWireId is not null || 
-            _placingKind is not null || _wireMode || _isPlacingPaste || prevHover != _hoverTerminal)
+            _placingKind is not null || _wireMode || _isPlacingPaste || prevHover != _hoverTerminal || prevInsertWire != _hoveredInsertWireId)
         {
             Redraw();
         }
@@ -2879,13 +3641,100 @@ private async void EditTimerComponent(ComponentModel timer)
             e.Handled = true;
             return;
         }
-        if (e.InitialPressMouseButton != MouseButton.Left) return;
-        if (_movingWireId is not null)
+        if (_drawingShapeStart is Point startPt)
         {
-            _movingWireId = null; _wireMoveOriginalPath = null; _wireMoveUndoSaved = false;
-            ReleaseCapture(); Redraw();
+            var endPt = new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+            if (Len(endPt - startPt) >= 15)
+            {
+                FinishDrawingShape(endPt);
+                return;
+            }
+        }
+
+        if (e.InitialPressMouseButton != MouseButton.Left) return;
+
+        if (_resizingBoxId is not null || _resizingTextId is not null)
+        {
+            _resizingBoxId = null;
+            _resizingCornerIndex = -1;
+            _resizingTextId = null;
+            ReleaseCapture();
+            Redraw();
+            e.Handled = true;
             return;
         }
+
+        if (_reconnectingWireId is Guid recWireId)
+        {
+            _reconnectingWireId = null;
+            ReleaseCapture();
+
+            var wire = _project.Wires.FirstOrDefault(w => w.Id == recWireId);
+            var target = FindNearestTerminal(GetWorldPosition(e), Math.Clamp(14.0 / _zoom, 6.0, 20.0));
+            if (wire is not null && target is { } newTerm)
+            {
+                var fixedCompId = _reconnectingStartEnd ? wire.EndComponentId : wire.StartComponentId;
+                var fixedTermId = _reconnectingStartEnd ? wire.EndTerminalId : wire.StartTerminalId;
+
+                // Нельзя подключать оба конца к одной и той же клемме
+                if (!(fixedCompId == newTerm.ComponentId && fixedTermId == newTerm.TerminalId))
+                {
+                    var fixedComp = _project.Components.FirstOrDefault(c => c.Id == fixedCompId);
+                    var newComp = _project.Components.FirstOrDefault(c => c.Id == newTerm.ComponentId);
+                    if (fixedComp is not null && newComp is not null)
+                    {
+                        PushUndoState();
+                        if (_reconnectingStartEnd)
+                        {
+                            wire.StartComponentId = newTerm.ComponentId;
+                            wire.StartTerminalId = newTerm.TerminalId;
+                        }
+                        else
+                        {
+                            wire.EndComponentId = newTerm.ComponentId;
+                            wire.EndTerminalId = newTerm.TerminalId;
+                        }
+
+                        var pA = TerminalPosition(
+                            _project.Components.First(c => c.Id == wire.StartComponentId),
+                            wire.StartTerminalId);
+                        var pB = TerminalPosition(
+                            _project.Components.First(c => c.Id == wire.EndComponentId),
+                            wire.EndTerminalId);
+                        var path = BuildWirePathAvoidingElements(pA, pB, wire.StartComponentId, wire.EndComponentId);
+                        wire.Waypoints = path.Skip(1).Take(Math.Max(0, path.Count - 2))
+                            .Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList();
+
+                        PruneOrphanWireJunctions();
+                        StatusText.Text = L("Wire_Reconnected");
+                    }
+                }
+            }
+
+            _hoverTerminal = null;
+            Redraw();
+            return;
+        }
+        if (_resizingLineId is not null)
+        {
+            _resizingBoxId = null;
+            _resizingLineId = null;
+            ReleaseCapture();
+            Redraw();
+            return;
+        }
+
+        if (_movingWireId is not null)
+        {
+            _movingWireId = null;
+            _wireMoveOriginalPath = null;
+            _wireMoveUndoSaved = false;
+            ReleaseCapture();
+            Redraw();
+            return;
+        }
+
+        // 3. Завершение прокладки нового провода
         if (_wireMode && _wireStart is not null)
         {
             var target = FindNearestTerminal(GetWorldPosition(e), Math.Clamp(8 / _zoom, 3.5, 12));
@@ -2896,7 +3745,11 @@ private async void EditTimerComponent(ComponentModel timer)
                 if (a is not null && b is not null)
                 {
                     PushUndoState();
-                    var path = BuildWirePathAvoidingElements(TerminalPosition(a, _wireStart.Value.TerminalId), TerminalPosition(b, target.Value.TerminalId), a.Id, b.Id);
+                    var wireStartPt = TerminalPosition(a, _wireStart.Value.TerminalId);
+                    var wireEndPt = TerminalPosition(b, target.Value.TerminalId);
+                    var path = _wireWaypoints.Count > 0
+                        ? BuildWirePath(wireStartPt, wireEndPt, _wireWaypoints)
+                        : BuildWirePathAvoidingElements(wireStartPt, wireEndPt, a.Id, b.Id);
                     _project.Wires.Add(new WireModel
                     {
                         StartComponentId = a.Id, StartTerminalId = _wireStart.Value.TerminalId,
@@ -2912,6 +3765,8 @@ private async void EditTimerComponent(ComponentModel timer)
             }
             _terminalPressPosition = null;
         }
+
+        // 4. Завершение рамки выделения
         if (_selectingArea)
         {
             _selectionCurrent = GetWorldPosition(e);
@@ -2939,6 +3794,25 @@ private async void EditTimerComponent(ComponentModel timer)
             Redraw();
         }
 
+        if (_dragging && _hoveredInsertWireId is Guid targetWireId && _dragOrigins.Count == 1)
+        {
+            var moved = _project.Components.FirstOrDefault(c => _dragOrigins.ContainsKey(c.Id));
+            if (moved is not null && !_project.Wires.Any(w => w.StartComponentId == moved.Id || w.EndComponentId == moved.Id))
+            {
+                var insertHit = FindWireForInlineInsert(moved.Kind, new Point(moved.X, moved.Y), moved.Rotation);
+                if (insertHit is { } hit && hit.Wire.Id == targetWireId)
+                {
+                    if (!_dragUndoSaved) PushUndoState();
+                    moved.X = hit.SnapX;
+                    moved.Y = hit.SnapY;
+                    moved.Rotation = hit.Rotation;
+                    SplitWireWithComponent(hit.Wire, hit.SegmentIndex, hit.Path, moved);
+                    StatusText.Text = L("Wire_Split_Inserted", moved.Tag);
+                }
+            }
+        }
+        _hoveredInsertWireId = null;
+
         _dragging = false;
         _dragUndoSaved = false;
         _dragOrigins.Clear();
@@ -2953,7 +3827,9 @@ private async void EditTimerComponent(ComponentModel timer)
             ReleaseCapture();
             Redraw();
             StatusText.Text = _simulator.Message;
+            CheckAndNotifyShortCircuit();
         }
+        
     }
 
     private void Canvas_PointerExited(object? sender, PointerEventArgs e)
@@ -3065,110 +3941,6 @@ private async void EditTimerComponent(ComponentModel timer)
         Search(0, 0);
         return Enumerable.Range(0, count).Select(i => (source[i].Terminal, targets[best[i]].Terminal)).ToList();
     }
-
-    // private void ClearTerminalBatch()
-    // {
-    //     _terminalBatchSource.Clear();
-    //     _terminalBatchTarget.Clear();
-    //     _terminalBatchSourceComponent = null;
-    //     _terminalBatchTargetComponent = null;
-    //     _terminalPressPosition = null;
-    // }
-
-    // private void HandleTerminalBatchClick((Guid ComponentId, string TerminalId) terminal)
-    // {
-    //     if (_terminalBatchSource.Any(t => _project.Components.All(c => c.Id != t.ComponentId)) ||
-    //         _terminalBatchTarget.Any(t => _project.Components.All(c => c.Id != t.ComponentId)))
-    //     {
-    //         ClearTerminalBatch();
-    //     }
-
-    //     if (_terminalBatchSourceComponent is null)
-    //     {
-    //         _terminalBatchSourceComponent = terminal.ComponentId;
-    //         _terminalBatchSource.Add(terminal);
-    //         StatusText.Text = "Начальная клемма выбрана. Можно выбрать ещё клеммы этого устройства, затем клеммы второго устройства в том же порядке.";
-    //         return;
-    //     }
-
-    //     if (_terminalBatchTargetComponent is null && terminal.ComponentId == _terminalBatchSourceComponent)
-    //     {
-    //         if (!_terminalBatchSource.Contains(terminal)) _terminalBatchSource.Add(terminal);
-    //         StatusText.Text = $"Выбрано клемм первого устройства: {_terminalBatchSource.Count}. Теперь выбери столько же клемм второго устройства в нужном порядке.";
-    //         return;
-    //     }
-
-    //     if (_terminalBatchTargetComponent is null) _terminalBatchTargetComponent = terminal.ComponentId;
-    //     if (terminal.ComponentId != _terminalBatchTargetComponent || _terminalBatchTarget.Contains(terminal)) return;
-    //     _terminalBatchTarget.Add(terminal);
-
-    //     if (_terminalBatchSource.Count == 1 || _terminalBatchTarget.Count >= _terminalBatchSource.Count)
-    //     {
-    //         PushUndoState();
-    //         var pairs = MatchTerminalGroups(_terminalBatchSource, _terminalBatchTarget);
-    //         foreach (var (source, target) in pairs)
-    //         {
-    //             var a = _project.Components.FirstOrDefault(c => c.Id == source.ComponentId);
-    //             var b = _project.Components.FirstOrDefault(c => c.Id == target.ComponentId);
-    //             if (a is null || b is null) continue;
-    //             var path = BuildWirePathAvoidingElements(TerminalPosition(a, source.TerminalId), TerminalPosition(b, target.TerminalId), a.Id, b.Id);
-    //             _project.Wires.Add(new WireModel
-    //             {
-    //                 StartComponentId = a.Id, StartTerminalId = source.TerminalId,
-    //                 EndComponentId = b.Id, EndTerminalId = target.TerminalId,
-    //                 ColorKey = _selectedWireColorKey,
-    //                 Waypoints = path.Skip(1).Take(Math.Max(0, path.Count - 2)).Select(p => new WireWaypoint { X = p.X, Y = p.Y }).ToList()
-    //             });
-    //         }
-    //         StatusText.Text = $"Проложено проводов: {Math.Min(_terminalBatchSource.Count, _terminalBatchTarget.Count)}.";
-    //         ClearTerminalBatch();
-    //         return;
-    //     }
-    //     StatusText.Text = $"Выбрано клемм второго устройства: {_terminalBatchTarget.Count} из {_terminalBatchSource.Count}.";
-    // }
-
-    // private List<((Guid ComponentId, string TerminalId) Source, (Guid ComponentId, string TerminalId) Target)> MatchTerminalGroups(
-    //     IReadOnlyList<(Guid ComponentId, string TerminalId)> sourceInput,
-    //     IReadOnlyList<(Guid ComponentId, string TerminalId)> targetInput)
-    // {
-    //     var source = sourceInput
-    //         .Select(t => (Terminal: t, Comp: _project.Components.FirstOrDefault(c => c.Id == t.ComponentId)))
-    //         .Where(x => x.Comp is not null)
-    //         .Select(x => (x.Terminal, Position: TerminalPosition(x.Comp!, x.Terminal.TerminalId)))
-    //         .OrderBy(x => x.Position.Y).ThenBy(x => x.Position.X).ToArray();
-    //     var targets = targetInput
-    //         .Select(t => (Terminal: t, Comp: _project.Components.FirstOrDefault(c => c.Id == t.ComponentId)))
-    //         .Where(x => x.Comp is not null)
-    //         .Select(x => (x.Terminal, Position: TerminalPosition(x.Comp!, x.Terminal.TerminalId)))
-    //         .OrderBy(x => x.Position.Y).ThenBy(x => x.Position.X).ToArray();
-
-    //     var count = Math.Min(source.Length, targets.Length);
-    //     if (count == 0) return new();
-
-    //     var used = new bool[targets.Length];
-    //     var current = new int[count];
-    //     var best = new int[count];
-    //     var bestCost = double.PositiveInfinity;
-    //     void Search(int index, double cost)
-    //     {
-    //         if (index == count)
-    //         {
-    //             if (cost < bestCost) { bestCost = cost; Array.Copy(current, best, count); }
-    //             return;
-    //         }
-    //         for (var j = 0; j < targets.Length; j++)
-    //         {
-    //             if (used[j]) continue;
-    //             var nextCost = cost + Math.Abs(source[index].Position.X - targets[j].Position.X) + Math.Abs(source[index].Position.Y - targets[j].Position.Y);
-    //             if (nextCost >= bestCost) continue;
-    //             used[j] = true; current[index] = j;
-    //             Search(index + 1, nextCost);
-    //             used[j] = false;
-    //         }
-    //     }
-    //     Search(0, 0);
-    //     return Enumerable.Range(0, count).Select(i => (source[i].Terminal, targets[best[i]].Terminal)).ToList();
-    // }
 
     private void Canvas_RightDown(PointerPressedEventArgs e)
     {
@@ -3374,23 +4146,25 @@ private async void EditTimerComponent(ComponentModel timer)
             };
             item.Click += (_, _) =>
             {
-                if (_simulator.IsRunning) return;
-                if (wire.ColorKey == color.Key) return;
-                PushUndoState();
-                wire.ColorKey = color.Key;
                 _selectedWireColorKey = color.Key;
                 WireColorDot.Fill = Brush(WireColorHex(_selectedWireColorKey));
-                _selectedWireId = null;
-                _selected = null;
-                _selectedComponentIds.Clear();
-                StatusText.Text = L("Wire_Selected_Color", colorName);
-                menu.Close();
-                Dispatcher.UIThread.Post(() =>
+
+                if (_selectedWireIds.Count > 0 && !_simulator.IsRunning)
                 {
-                    _selectedWireId = null;
-                    Redraw();
-                    SchematicCanvas.InvalidateVisual();
-                }, DispatcherPriority.Render);
+                    var targets = _project.Wires.Where(w => _selectedWireIds.Contains(w.Id)).ToList();
+                    if (targets.Any(w => !string.Equals(w.ColorKey, color.Key, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        PushUndoState();
+                        foreach (var w in targets)
+                            w.ColorKey = color.Key;
+                    }
+                    StatusText.Text = L("Wire_Selected_Color_Changed", colorName);
+                }
+                else
+                {
+                    StatusText.Text = L("Wire_New_Color", colorName);
+                }
+                Redraw();
             };
             menu.Items.Add(item);
         }
@@ -3473,6 +4247,12 @@ private async void EditTimerComponent(ComponentModel timer)
         }
 
         var ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
+        if (ctrl && e.Key == Key.B)
+        {
+            ToggleLibrary_Click(null, null!);
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.S && ctrl)
         {
             _ = SaveProjectAsync();
@@ -3557,10 +4337,14 @@ private async void EditTimerComponent(ComponentModel timer)
     {
         return new ProjectDocument
         {
+
             SchemaVersion = source.SchemaVersion,
             Name = source.Name,
             Components = source.Components.Select(c => new ComponentModel
             {
+                CustomWidth = c.CustomWidth,
+                CustomHeight = c.CustomHeight,
+                FontSize = c.FontSize,
                 EnableTon = c.EnableTon,
                 EnableTof = c.EnableTof,
                 DelayOnSeconds = c.DelayOnSeconds,
@@ -3615,6 +4399,7 @@ private async void EditTimerComponent(ComponentModel timer)
             return;
         }
 
+        _selectedWireIds.Clear();
         ReleaseCapture();
         _project = _undoStack.Pop();
         _selected = null;
@@ -3623,6 +4408,8 @@ private async void EditTimerComponent(ComponentModel timer)
         _wireStart = null;
         _wireWaypoints.Clear();
         _wireMode = false;
+        ClearLineChain();
+        _drawingShapeStart = null;
         _selectingArea = false;
         _placingKind = null;
         _dragging = false;
@@ -3635,14 +4422,31 @@ private async void EditTimerComponent(ComponentModel timer)
         StatusText.Text = L("Undo_Done");
     }
 
+    private void ClearLineChain()
+    {
+        _lineChainFirstPoint = null;
+        _lineChainActive = false;
+    }
+
     private void CancelTool()
     {
+        if (InlineTextEditor.IsVisible)
+            CommitInlineTextEdit(true);
+        _drawingShapeStart = null;
+        ClearLineChain();
+        _resizingBoxId = null;
+        _resizingLineId = null;
+        _resizingTextId = null;
+        _resizingCornerIndex = -1;
         if (_handMode)
         {
             _handMode = false;
             UpdateHandToolAppearance();
             Cursor = new Cursor(StandardCursorType.Arrow);
         }
+        _selectedWireIds.Clear();
+        _hoveredInsertWireId = null;
+        _reconnectingWireId = null;
         _isPlacingPaste = false;
         _placingKind = null; _wireMode = false; _wireStart = null;
         _wireWaypoints.Clear();
@@ -3659,8 +4463,27 @@ private async void EditTimerComponent(ComponentModel timer)
     private ComponentModel? HitComponent(Point point) => _project.Components.AsEnumerable().Reverse()
         .FirstOrDefault(c =>
         {
+            if (c.Kind == ComponentKind.TextLabel)
+            {
+                var (textWidth, textHeight) = GetTextSize(c);
+                return new Rect(c.X - 6, c.Y - 14, Math.Max(70, textWidth + 12), textHeight + 20).Contains(point);
+            }
+
+            if (c.Kind == ComponentKind.DrawLine)
+            {
+                var (ls, le) = GetDrawLineEndpoints(c);
+                return DistanceToSegment(point, ls, le) <= Math.Clamp(12.0 / _zoom, 7.0, 18.0);
+            }
+
+            if (c.Kind is ComponentKind.DrawRectangle or ComponentKind.DrawEllipse)
+            {
+                var w = c.CustomWidth > 0 ? c.CustomWidth : 80;
+                var h = c.CustomHeight > 0 ? c.CustomHeight : 50;
+                return new Rect(c.X - w / 2.0 - 8, c.Y - h / 2.0 - 8, w + 16, h + 16).Contains(point);
+            }
             if (c.Kind == ComponentKind.WireJunction)
                 return !_simulator.IsRunning && new Rect(c.X - 8, c.Y - 8, 16, 16).Contains(point);
+
 
             var poles = c.Kind switch
             {
@@ -3693,6 +4516,15 @@ private async void EditTimerComponent(ComponentModel timer)
             }
         }
         return best;
+    }
+
+    private static (Point Start, Point End) GetDrawLineEndpoints(ComponentModel line)
+    {
+        var halfW = (line.CustomWidth > 0 ? line.CustomWidth : 80) / 2.0;
+        var rad = line.Rotation * Math.PI / 180.0;
+        var dx = halfW * Math.Cos(rad);
+        var dy = halfW * Math.Sin(rad);
+        return (new Point(line.X - dx, line.Y - dy), new Point(line.X + dx, line.Y + dy));
     }
 
     private Point TerminalPosition(ComponentModel c, string terminalId)
@@ -3734,17 +4566,27 @@ private async void EditTimerComponent(ComponentModel timer)
     private void DeleteSelected()
     {
         if (_simulator.IsRunning) return;
-        if (_selectedWireId is Guid wireId)
+
+        if (_selectedWireIds.Count > 0 || _selectedWireId is not null)
         {
-            if (!_project.Wires.Any(w => w.Id == wireId)) return;
-            PushUndoState();
-            _project.Wires.RemoveAll(w => w.Id == wireId);
-            PruneOrphanWireJunctions();
-            _selectedWireId = null;
-            ClearTerminalBatch();
-            Redraw(); StatusText.Text = L("Wire_Deleted");
-            return;
+            var toDelete = _selectedWireIds.ToList();
+            if (_selectedWireId is Guid sw && !toDelete.Contains(sw))
+                toDelete.Add(sw);
+
+            if (toDelete.Count > 0)
+            {
+                PushUndoState();
+                var count = _project.Wires.RemoveAll(w => toDelete.Contains(w.Id));
+                PruneOrphanWireJunctions();
+                _selectedWireIds.Clear();
+                _selectedWireId = null;
+                ClearTerminalBatch();
+                Redraw();
+                StatusText.Text = L("Wire_Deleted");
+                return;
+            }
         }
+
         if (_selectedComponentIds.Count == 0 && _selected is not null)
             _selectedComponentIds.Add(_selected.Id);
         if (_selectedComponentIds.Count == 0) return;
@@ -3840,6 +4682,7 @@ private void Redraw()
     {
         try
         {
+            _shortCircuitBlinkVisuals.Clear();
             _importWarningVisuals.Clear();
             _importWarningRings.Clear();
             _currentFlowDots.Clear();
@@ -3857,8 +4700,11 @@ private void Redraw()
                 SchematicCanvas.Children.RemoveRange(_gridCount, SchematicCanvas.Children.Count - _gridCount);
             }
 
+            var inlinePreview = GetActiveInlinePreview();
             foreach (var wire in _project.Wires)
             {
+                if (wire.Id == _reconnectingWireId) continue;
+
                 var start = _project.Components.FirstOrDefault(c => c.Id == wire.StartComponentId);
                 var end = _project.Components.FirstOrDefault(c => c.Id == wire.EndComponentId);
                 if (start is null || end is null) continue;
@@ -3866,10 +4712,53 @@ private void Redraw()
                 var a = TerminalPosition(start, wire.StartTerminalId);
                 var b = TerminalPosition(end, wire.EndTerminalId);
                 var path = BuildWirePath(a, b, wire.Waypoints?.Select(p => new Point(p.X, p.Y)));
-                DrawWirePath(path, WireColorHex(wire.ColorKey), selected: _selectedWireId == wire.Id);
+
+                if (inlinePreview is { } ip && ip.Wire.Id == wire.Id)
+                {
+                    var terms = ComponentTerminals.Get(ip.Ghost);
+                    if (terms.Count == 2)
+                    {
+                        var termA = terms[0];
+                        var termB = terms[1];
+                        var posA = TerminalPosition(ip.Ghost, termA.Id);
+                        var posB = TerminalPosition(ip.Ghost, termB.Id);
+                        var p1 = ip.Path[ip.SegmentIndex];
+                        var p2 = ip.Path[ip.SegmentIndex + 1];
+                        if ((p2.X - p1.X) * (posB.X - posA.X) + (p2.Y - p1.Y) * (posB.Y - posA.Y) < 0)
+                        {
+                            (termA, termB) = (termB, termA);
+                            (posA, posB) = (posB, posA);
+                        }
+
+                        var leftPath = BuildWirePath(ip.Path[0], posA, ip.Path.Skip(1).Take(ip.SegmentIndex));
+                        var rightPath = BuildWirePath(posB, ip.Path[^1], ip.Path.Skip(ip.SegmentIndex + 1).Take(Math.Max(0, ip.Path.Count - ip.SegmentIndex - 2)));
+                        DrawWirePath(leftPath, "#38BDF8", highlighted: true);
+                        DrawWirePath(rightPath, "#38BDF8", highlighted: true);
+                        continue;
+                    }
+                }
+
+                DrawWirePath(path, WireColorHex(wire.ColorKey), selected: _selectedWireIds.Contains(wire.Id));
+                if (_simulator.IsRunning && _simulator.ShortCircuitWireIds.Contains(wire.Id))
+                {
+                    for (var i = 0; i < path.Count - 1; i++)
+                    {
+                        var highlight = new Line
+                        {
+                            StartPoint = path[i],
+                            EndPoint = path[i + 1],
+                            Stroke = Brush("#EF4444"),
+                            StrokeThickness = 6.0,
+                            Opacity = _blinkOn ? 0.95 : 0.18,
+                            IsHitTestVisible = false
+                        };
+                        SchematicCanvas.Children.Add(highlight);
+                        _shortCircuitBlinkVisuals.Add(highlight);
+                    }
+                }
                 if (_simulator.IsRunning && IsCurrentFlowWire(wire))
                     DrawCurrentFlowDots(path, _simulator.IsCurrentFlowForward(wire.Id));
-            }
+            }   
 
             foreach (var c in _project.Components)
             {
@@ -3877,6 +4766,25 @@ private void Redraw()
                     ? "#2563EB"
                     : GetComponentColor(c);
                 DrawComponent(c, Brush(color));
+                if (_simulator.IsRunning && _simulator.ShortCircuitComponentIds.Contains(c.Id))
+                    {
+                        var faultRect = new Rectangle
+                        {
+                            Width = 76,
+                            Height = 68,
+                            RadiusX = 6,
+                            RadiusY = 6,
+                            Stroke = Brush("#EF4444"),
+                            StrokeThickness = 2.5,
+                            Fill = Brush("#28EF4444"),
+                            Opacity = _blinkOn ? 0.95 : 0.18,
+                            IsHitTestVisible = false
+                        };
+                        Canvas.SetLeft(faultRect, c.X - 38);
+                        Canvas.SetTop(faultRect, c.Y - 34);
+                        SchematicCanvas.Children.Add(faultRect);
+                        _shortCircuitBlinkVisuals.Add(faultRect);
+                    }
             }
             if (_isPlacingPaste && !_simulator.IsRunning && _clipboardComponents.Count > 0)
             {
@@ -3887,6 +4795,7 @@ private void Redraw()
                 // Рисуем провода из буфера
                 foreach (var w in _clipboardWires)
                 {
+                    
                     var startComp = _clipboardComponents.FirstOrDefault(c => c.Id == w.StartComponentId);
                     var endComp = _clipboardComponents.FirstOrDefault(c => c.Id == w.EndComponentId);
                     if (startComp is null || endComp is null) continue;
@@ -3903,6 +4812,7 @@ private void Redraw()
 
                 foreach (var c in _clipboardComponents)
                 {
+                    
                     var preview = new ComponentModel
                     {
                         Kind = c.Kind,
@@ -3921,24 +4831,85 @@ private void Redraw()
                 foreach (var shortPoint in _simulator.ShortCircuitPoints)
                     DrawShortCircuitSpark(new Point(shortPoint.X, shortPoint.Y));
 
-            var previewKind = _placingKind ?? (_dragOverCanvas ? _dragInFlight?.Kind : null);
-            if (previewKind is not null && !_simulator.IsRunning)
+            if (_drawingShapeStart is Point sp && _placingKind is ComponentKind sk && !_simulator.IsRunning)
             {
-                var previewRotation = _placingKind is not null
-                    ? _placingRotation
-                    : (ComponentTerminals.IsPowerMarker(previewKind.Value) ? 90 : 0);
-
-                var preview = new ComponentModel
+                var ep = new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+                if (sk == ComponentKind.DrawLine) DrawTerminal(sp.X, sp.Y, true);
+                if (_lineChainActive && _lineChainFirstPoint is Point chainStart &&
+                    Len(chainStart - sp) > 1)
                 {
-                    Kind = previewKind.Value,
-                    Tag = "?",
-                    X = Snap(_cursorPosition.X),
-                    Y = Snap(_cursorPosition.Y),
-                    Rotation = previewRotation,
-                    Phases = previewKind == ComponentKind.AcSupply ? _pendingAcPhases : 1,
-                    Voltage = previewKind == ComponentKind.AcSupply ? _pendingAcVoltage : 230
-                };
-                DrawComponent(preview, Brush("#7896C4"), true);
+                    var ring = new Ellipse
+                    {
+                        Width = 15, Height = 15,
+                        Stroke = Brush("#D97706"), StrokeThickness = 1.4,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(ring, chainStart.X - 7.5);
+                    Canvas.SetTop(ring, chainStart.Y - 7.5);
+                    SchematicCanvas.Children.Add(ring);
+                }
+                if (sk == ComponentKind.DrawLine)
+                {
+                    var dist = Len(ep - sp);
+                    if (dist >= 2)
+                    {
+                        var linePreview = new ComponentModel
+                        {
+                            Kind = ComponentKind.DrawLine,
+                            X = (sp.X + ep.X) / 2.0,
+                            Y = (sp.Y + ep.Y) / 2.0,
+                            CustomWidth = dist,
+                            Rotation = (int)Math.Round(Math.Atan2(ep.Y - sp.Y, ep.X - sp.X) * 180.0 / Math.PI)
+                        };
+                        DrawComponent(linePreview, Brush("#7896C4"), true);
+                    }
+                }
+                else
+                {
+                    var boxPreview = new ComponentModel
+                    {
+                        Kind = sk,
+                        X = (sp.X + ep.X) / 2.0,
+                        Y = (sp.Y + ep.Y) / 2.0,
+                        CustomWidth = Math.Max(10, Math.Abs(ep.X - sp.X)),
+                        CustomHeight = Math.Max(10, Math.Abs(ep.Y - sp.Y))
+                    };
+                    DrawComponent(boxPreview, Brush("#7896C4"), true);
+                }
+            }
+            else
+            {
+                var previewKind = _placingKind ?? (_dragOverCanvas ? _dragInFlight?.Kind : null);
+                if (previewKind is not null && !_simulator.IsRunning)
+                {
+                    
+                    if (previewKind is ComponentKind.DrawLine or ComponentKind.DrawRectangle or ComponentKind.DrawEllipse)
+                    {
+                        var p0 = new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+                        DrawTerminal(p0.X, p0.Y, true);
+                    }
+                    else
+                    {
+                        var baseRot = _placingKind is not null
+                            ? _placingRotation
+                            : (ComponentTerminals.IsPowerMarker(previewKind.Value) ? 90 : 0);
+                        var snapHit = _hoveredInsertWireId is not null
+                            ? FindWireForInlineInsert(previewKind.Value, _cursorPosition, baseRot)
+                            : null;
+
+                        var preview = new ComponentModel
+                        {
+                            Kind = previewKind.Value,
+                            Tag = "?",
+                            X = snapHit?.SnapX ?? Snap(_cursorPosition.X),
+                            Y = snapHit?.SnapY ?? Snap(_cursorPosition.Y),
+                            Rotation = snapHit?.Rotation ?? baseRot,
+                            Phases = previewKind == ComponentKind.AcSupply ? _pendingAcPhases : 1,
+                            Voltage = previewKind == ComponentKind.AcSupply ? _pendingAcVoltage : 230
+                        };
+                        DrawComponent(preview, Brush("#7896C4"), true);
+                    }
+                }
             }
             if (_wireStart is not null && _wireMode)
             {
@@ -3957,6 +4928,29 @@ private void Redraw()
                     var path = BuildWirePath(a, target, _wireWaypoints);
                     DrawWirePath(path, WireColorHex(_selectedWireColorKey), dashed: true);
                     DrawTerminal(a.X, a.Y, true);
+                }
+            }
+            if (_reconnectingWireId is Guid recId && !_simulator.IsRunning)
+            {
+                var recWire = _project.Wires.FirstOrDefault(w => w.Id == recId);
+                if (recWire is not null)
+                {
+                    var fixedCompId = _reconnectingStartEnd ? recWire.EndComponentId : recWire.StartComponentId;
+                    var fixedTermId = _reconnectingStartEnd ? recWire.EndTerminalId : recWire.StartTerminalId;
+                    var fixedComp = _project.Components.FirstOrDefault(c => c.Id == fixedCompId);
+                    if (fixedComp is not null)
+                    {
+                        var fixedPt = TerminalPosition(fixedComp, fixedTermId);
+                        var hoverComp = _hoverTerminal is not null
+                            ? _project.Components.FirstOrDefault(c => c.Id == _hoverTerminal.Value.ComponentId)
+                            : null;
+                        var targetPt = hoverComp is not null
+                            ? TerminalPosition(hoverComp, _hoverTerminal!.Value.TerminalId)
+                            : new Point(Snap(_cursorPosition.X), Snap(_cursorPosition.Y));
+
+                        DrawWirePath(BuildWirePath(fixedPt, targetPt, null), WireColorHex(recWire.ColorKey), dashed: true);
+                        DrawTerminal(fixedPt.X, fixedPt.Y, true);
+                    }
                 }
             }
 
@@ -4012,7 +5006,7 @@ private void Redraw()
     {
         if (!_simulator.IsRunning) return _darkTheme ? "#FFFFFF" : "#000000";
 
-        var energizedColor = _darkTheme ? "#22C55E" : "#15803D";
+        var energizedColor = _darkTheme ? "#EF4444" : "#DC2626";
         var inactiveLoadColor = _darkTheme ? "#CBD5E1" : "#64748B";
         var idleElementColor = _darkTheme ? "#E2E8F0" : "#334155";
 
@@ -4026,16 +5020,16 @@ private void Redraw()
 
     
     private void DrawGrid()
-  {
-      var width = Math.Max(1500, double.IsNaN(SchematicCanvas.Width) ? 0 : SchematicCanvas.Width);
-      var height = Math.Max(1000, double.IsNaN(SchematicCanvas.Height) ? 0 : SchematicCanvas.Height);
-      var brush = Brush(_darkTheme ? "#454545" : "#CBD5E1");
-      _gridLayer = new GridLayer(width, height, brush, 0.65, GridSize);
-      _gridLayer.SetZoom(_zoom);
-      SchematicCanvas.Children.Add(_gridLayer);
-      var frame = new Rectangle { Width = width, Height = height, Stroke = Brush(_darkTheme ? "#8A8A8A" : "#334155"), StrokeThickness = 2, Fill = Brushes.Transparent, IsHitTestVisible = false };
-      Canvas.SetLeft(frame, 0); Canvas.SetTop(frame, 0); SchematicCanvas.Children.Add(frame);
-  }
+    {
+        var width = Math.Max(1500, double.IsNaN(SchematicCanvas.Width) ? 0 : SchematicCanvas.Width);
+        var height = Math.Max(1000, double.IsNaN(SchematicCanvas.Height) ? 0 : SchematicCanvas.Height);
+        var brush = Brush(_darkTheme ? "#4C566A" : "#CBD5E1");
+        _gridLayer = new GridLayer(width, height, brush, 0.65, GridSize);
+        _gridLayer.SetZoom(_zoom);
+        SchematicCanvas.Children.Add(_gridLayer);
+        var frame = new Rectangle { Width = width, Height = height, Stroke = Brush(_darkTheme ? "#3B4252" : "#334155"), StrokeThickness = 2, Fill = Brushes.Transparent, IsHitTestVisible = false };
+        Canvas.SetLeft(frame, 0); Canvas.SetTop(frame, 0); SchematicCanvas.Children.Add(frame);
+    }
 
     private static void AppendDistinctPoint(List<Point> points, Point point)
     {
@@ -4323,24 +5317,46 @@ private void Redraw()
         return true;
     }
 
-    private void DrawWirePath(IReadOnlyList<Point> points, string colorHex, bool dashed = false, bool selected = false)
+    private void DrawWirePath(IReadOnlyList<Point> points, string colorHex, bool dashed = false, bool selected = false, bool highlighted = false)
     {
         if (points.Count < 2) return;
         var dash = dashed ? new DoubleCollection { 4, 3 } : null;
+        var strokeColor = highlighted ? "#38BDF8" : (selected ? "#F59E0B" : colorHex);
+        var thickness = highlighted ? 4.8 : (selected ? 5.0 : (dashed ? 2.0 : 2.3));
 
         for (var i = 0; i < points.Count - 1; i++)
         {
             var a = points[i];
             var b = points[i + 1];
             AddWireSegment(a.X, a.Y, b.X, b.Y,
-                selected ? "#F59E0B" : colorHex,
+                strokeColor,
                 dash,
-                selected ? 5.0 : (dashed ? 2.0 : 2.3),
+                thickness,
                 dashed ? 0.9 : 1);
         }
 
-        DrawTerminal(points[0].X, points[0].Y);
-        DrawTerminal(points[^1].X, points[^1].Y);
+        if (selected)
+        {
+            foreach (var pt in new[] { points[0], points[^1] })
+            {
+                var handle = new Ellipse
+                {
+                    Width = 10, Height = 10,
+                    Fill = Brush("#FEF3C7"),
+                    Stroke = Brush("#D97706"),
+                    StrokeThickness = 1.8,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(handle, pt.X - 5);
+                Canvas.SetTop(handle, pt.Y - 5);
+                SchematicCanvas.Children.Add(handle);
+            }
+        }
+        else
+        {
+            DrawTerminal(points[0].X, points[0].Y);
+            DrawTerminal(points[^1].X, points[^1].Y);
+        }
     }
     
     private void AddUprightTerminalNumber(string number, Point terminalPos, bool placeLeft = false)
@@ -4394,22 +5410,6 @@ private void Redraw()
 
         UpdateCurrentFlowDots();
     }
-
-    private void UpdateBlinkingLampVisuals()
-    {
-        foreach (var lamp in _blinkingLampVisuals)
-        {
-            var lampOn = _blinkOn && _simulator.IsEnergized(lamp.ComponentId);
-            var stroke = lampOn ? lamp.OnStroke : lamp.OffStroke;
-            lamp.Halo.IsVisible = lampOn;
-            lamp.Bulb.Stroke = stroke;
-            lamp.Bulb.Fill = lampOn ? lamp.OnStroke : Brushes.Transparent;
-            foreach (var line in lamp.Lines)
-                line.Stroke = stroke;
-            lamp.SignalLine.Stroke = stroke;
-        }
-    }
-
     private void UpdateCurrentFlowDots()
     {
         const double spacing = 24;
@@ -4451,6 +5451,29 @@ private void Redraw()
             }
         }
     }
+
+    private void UpdateBlinkingLampVisuals()
+    {
+        foreach (var lamp in _blinkingLampVisuals)
+        {
+            var lampOn = _blinkOn && _simulator.IsEnergized(lamp.ComponentId);
+            var stroke = lampOn ? lamp.OnStroke : lamp.OffStroke;
+            lamp.Halo.IsVisible = lampOn;
+            lamp.Bulb.Stroke = stroke;
+            lamp.Bulb.Fill = lampOn ? lamp.OnStroke : Brushes.Transparent;
+            foreach (var line in lamp.Lines)
+                line.Stroke = stroke;
+            lamp.SignalLine.Stroke = stroke;
+        }
+    }
+
+
+     private sealed record CurrentFlowDotVisual(
+        Ellipse Element,
+        IReadOnlyList<(Point Start, Point End, double Length)> Segments,
+        double TotalLength,
+        double BaseDistance,
+        bool Forward);
 
     private bool IsCurrentFlowWire(WireModel wire)
     {
@@ -4536,7 +5559,15 @@ private void Redraw()
         const double fadeSeconds = 1.2;
 
         if (elapsed >= holdSeconds + fadeSeconds)
+        {
+            _importWarningTimer.Stop();
+            if (_activeTab is not null)
+            {
+                _activeTab.CadImportUnconnectedTerminals.Clear();
+                _activeTab.ImportWarningShownUtc = null;
+            }
             return (0, 1);
+        }
 
         var fade = elapsed <= holdSeconds
             ? 1.0
@@ -4656,9 +5687,42 @@ private void Redraw()
         }
     }
 
+    private void DrawSelectionHandle(Point pt)
+    {
+        var handle = new Ellipse
+        {
+            Width = 9, Height = 9,
+            Fill = Brush("#FEF3C7"), Stroke = Brush("#D97706"),
+            StrokeThickness = 1.6, IsHitTestVisible = false
+        };
+        Canvas.SetLeft(handle, pt.X - 4.5);
+        Canvas.SetTop(handle, pt.Y - 4.5);
+        SchematicCanvas.Children.Add(handle);
+    }
+
+    private (double Width, double Height) GetTextSize(ComponentModel text)
+    {
+        var zoomFactor = Math.Clamp(Math.Pow(_zoom, -0.25), 0.78, 1.32);
+        var fontSize = Math.Clamp(text.FontSize > 0 ? text.FontSize : 13, 6, 96) * zoomFactor;
+        var lines = (string.IsNullOrWhiteSpace(text.Tag) ? "Текст..." : text.Tag).Split('\n');
+        var charsPerLine = Math.Max(1, (int)Math.Floor(260.0 / Math.Max(1.0, fontSize * 0.55)));
+        var lineCount = lines.Sum(line => Math.Max(1, (int)Math.Ceiling(line.Length / (double)charsPerLine)));
+        var maxChars = lines.Max(line => line.Length);
+        var width = Math.Clamp(maxChars * fontSize * 0.55, 40, 260);
+        return (width, lineCount * fontSize * 1.3);
+    }
+
+    private Point GetTextResizeHandle(ComponentModel text)
+    {
+        var (width, height) = GetTextSize(text);
+        return new Point(text.X + width + 8, text.Y - 8 + height + 8);
+    }
+
     private void DrawComponent(ComponentModel c, IBrush color, bool preview = false)
     {
-        var group = new Canvas { Width = 100, Height = 64, Opacity = preview ? 0.55 : 1, IsHitTestVisible = false };
+        var isDimmed = !preview && _simulator.IsRunning && !_simulator.IsEnergized(c.Id) && c.Kind != ComponentKind.WireJunction;
+        var elementOpacity = preview ? 0.55 : (isDimmed ? 0.40 : 1.0);
+        var group = new Canvas { Width = 100, Height = 64, Opacity = elementOpacity, IsHitTestVisible = false };
         var stroke = color;
         var contactClosed = c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P
             ? !preview && _simulator.IsRunning && _simulator.IsContactorClosed(c.Id, _project)
@@ -4670,6 +5734,64 @@ private void Redraw()
 
         switch (c.Kind)
         {
+            case ComponentKind.TextLabel:
+            {
+                if (_editingTextComponent?.Id == c.Id) break;
+                var txt = string.IsNullOrWhiteSpace(c.Tag) ? "Текст..." : c.Tag;
+                var tb = new TextBlock
+                {
+                    Text = txt,
+                    FontSize = c.FontSize > 0 ? c.FontSize : 13,
+                    FontWeight = FontWeight.Medium,
+                    Foreground = stroke,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 260
+                };
+                group.Children.Add(tb);
+                Canvas.SetLeft(tb, 50);
+                Canvas.SetTop(tb, 24);
+                break;
+            }
+            case ComponentKind.DrawRectangle:
+            {
+                var w = c.CustomWidth > 0 ? c.CustomWidth : 80;
+                var h = c.CustomHeight > 0 ? c.CustomHeight : 50;
+                group.Children.Add(new Rectangle
+                {
+                    Width = w,
+                    Height = h,
+                    Stroke = stroke,
+                    StrokeThickness = 1.8,
+                    Fill = Brushes.Transparent
+                });
+                Canvas.SetLeft(group.Children[^1], 50 - w / 2.0);
+                Canvas.SetTop(group.Children[^1], 32 - h / 2.0);
+                break;
+            }
+            case ComponentKind.DrawEllipse:
+            {
+                var w = c.CustomWidth > 0 ? c.CustomWidth : 70;
+                var h = c.CustomHeight > 0 ? c.CustomHeight : 50;
+                group.Children.Add(new Ellipse
+                {
+                    Width = w,
+                    Height = h,
+                    Stroke = stroke,
+                    StrokeThickness = 1.8,
+                    Fill = Brushes.Transparent
+                });
+                Canvas.SetLeft(group.Children[^1], 50 - w / 2.0);
+                Canvas.SetTop(group.Children[^1], 32 - h / 2.0);
+                break;
+            }
+            
+            case ComponentKind.DrawLine:
+            {
+                var w = c.CustomWidth > 0 ? c.CustomWidth : 80;
+                AddLine(group, 50 - w / 2.0, 32, 50 + w / 2.0, 32, stroke, 2.0);
+                break;
+                
+            }
             case ComponentKind.PowerPhase:
             case ComponentKind.PowerNeutral:
             case ComponentKind.PowerEarth:
@@ -4684,7 +5806,9 @@ private void Redraw()
             case ComponentKind.PowerDcEarth:
                 DrawPowerMarker(group, c.Kind, stroke, c.Rotation);
                 break;
-            case ComponentKind.Breaker1P: case ComponentKind.Breaker1PN: case ComponentKind.Breaker2P:
+            case ComponentKind.Breaker1P: case ComponentKind.Breaker1PN: case ComponentKind.Breaker2P: case ComponentKind.BreakerUnifilar:
+            DrawMultiPoleDevice(group, c.Kind, stroke, contactClosed, c.Tag);
+                break;
             case ComponentKind.Breaker3P: case ComponentKind.Breaker3PN: case ComponentKind.Rcd1PN:
             case ComponentKind.Rcd3PN: case ComponentKind.ThermalRelay: case ComponentKind.SurgeProtector1P:
             case ComponentKind.SurgeProtector3PN:
@@ -4703,7 +5827,7 @@ private void Redraw()
             case ComponentKind.Bell:
             {
                 var bellOn = !preview && _simulator.IsRunning && _simulator.IsEnergized(c.Id);
-                var bellStroke = bellOn ? Brush("#16A34A") : stroke;
+                var bellStroke = bellOn ? Brush(_darkTheme ? "#EF4444" : "#DC2626") : stroke;
                 AddLine(group, 50, 2, 50, 16, bellStroke, 2);
                 AddLine(group, 50, 48, 50, 62, bellStroke, 2);
                 AddLine(group, 50, 16, 50, 48, bellStroke, 2);
@@ -4727,7 +5851,7 @@ private void Redraw()
             case ComponentKind.Siren:
             {
                 var sirenOn = !preview && _simulator.IsRunning && _simulator.IsEnergized(c.Id);
-                var sirenStroke = sirenOn ? Brush("#16A34A") : stroke;
+                 var sirenStroke = sirenOn ? Brush(_darkTheme ? "#EF4444" : "#DC2626") : stroke;
                 AddLine(group, 50, 2, 50, 18, sirenStroke, 2);
                 AddLine(group, 50, 46, 50, 62, sirenStroke, 2);
                 group.Children.Add(new Rectangle
@@ -4977,7 +6101,9 @@ private void Redraw()
                     var timeBadge = new TextBlock
                     {
                         Text = timerText,
-                        Foreground = _simulator.IsRunning && _simulator.IsTimerOutputActive(c.Id) ? Brush("#16A34A") : stroke,
+                        Foreground = _simulator.IsRunning && _simulator.IsTimerOutputActive(c.Id)
+                         ? Brush(_darkTheme ? "#EF4444" : "#DC2626")
+                         : stroke,
                         FontSize = 8,
                         Width = 31,
                         TextAlignment = TextAlignment.Center,
@@ -5047,23 +6173,19 @@ private void Redraw()
             case ComponentKind.BlinkingLamp:
                 var lampOn = !preview && _simulator.IsRunning && _simulator.IsEnergized(c.Id) &&
                     (c.Kind != ComponentKind.BlinkingLamp || _blinkOn);
-                var sourceGlow = Color.Parse(string.IsNullOrWhiteSpace(c.GlowColorHex) ? "#FDE047" : c.GlowColorHex);
-                var softenedGlow = Color.FromRgb(
-                    (byte)(sourceGlow.R * 0.6 + 255 * 0.4),
-                    (byte)(sourceGlow.G * 0.6 + 255 * 0.4),
-                    (byte)(sourceGlow.B * 0.6 + 255 * 0.4));
-                var glowBrush = new SolidColorBrush(softenedGlow);
+                var sourceGlow = Color.Parse(string.IsNullOrWhiteSpace(c.GlowColorHex) ? "#FACC15" : c.GlowColorHex);
+                var glowBrush = new SolidColorBrush(sourceGlow);
                 var lampStroke = lampOn ? glowBrush : stroke;
                 Ellipse? halo = null;
                 if (lampOn || c.Kind == ComponentKind.BlinkingLamp)
                 {
-                    var haloColor = Color.FromArgb(55, softenedGlow.R, softenedGlow.G, softenedGlow.B);
+                    var haloColor = Color.FromArgb(95, sourceGlow.R, sourceGlow.G, sourceGlow.B);
                     halo = new Ellipse
                     {
                         Width = 54,
                         Height = 54,
                         Fill = new SolidColorBrush(haloColor),
-                        Effect = new DropShadowEffect { Color = softenedGlow, BlurRadius = 18, OffsetX = 0, OffsetY = 0, Opacity = 0.38 },
+                        Effect = new DropShadowEffect { Color = sourceGlow, BlurRadius = 20, OffsetX = 0, OffsetY = 0, Opacity = 0.55 },
                         IsVisible = lampOn,
                         IsHitTestVisible = false
                     };
@@ -5103,7 +6225,7 @@ private void Redraw()
             case ComponentKind.AcMotor:
             case ComponentKind.AcMotor1P:
                 var motorOn = !preview && _simulator.IsRunning && _simulator.IsEnergized(c.Id);
-                var motorStroke = motorOn ? Brush("#16A34A") : stroke;
+                var motorStroke = motorOn ? Brush(_darkTheme ? "#EF4444" : "#DC2626") : stroke;
                 if (c.Kind is ComponentKind.Motor or ComponentKind.DcMotor)
                 {
                     AddLine(group, 10, 28, 31, 28, motorStroke, 2);
@@ -5112,10 +6234,10 @@ private void Redraw()
                 if (motorOn)
                 {
                     group.Children.Add(new Ellipse
-                    {
-                        Width = 42, Height = 42, Fill = Brush("#DCFCE7"),
-                        Stroke = Brush("#86EFAC"), StrokeThickness = 1.4, Opacity = 0.72
-                    });
+                 {
+                     Width = 42, Height = 42, Fill = Brush("#FEE2E2"),
+                     Stroke = Brush("#FCA5A5"), StrokeThickness = 1.4, Opacity = 0.35
+                 });
                     Canvas.SetLeft(group.Children[^1], 29); Canvas.SetTop(group.Children[^1], 7);
                 }
                 if (c.Kind == ComponentKind.AcMotor)
@@ -5185,8 +6307,11 @@ private void Redraw()
 
         var symbolScaleX = c.Kind switch
         {
-            ComponentKind.ThermalRelay or ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN => 1.0,
-            ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.SurgeProtector1P or ComponentKind.SurgeProtector3PN => ComponentTerminals.PoleSpacing / 50.0,
+            ComponentKind.ThermalRelay or ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P
+                or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN
+                or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN
+                or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN => 1.0,
+            ComponentKind.SurgeProtector1P or ComponentKind.SurgeProtector3PN => ComponentTerminals.PoleSpacing / 50.0,
             _ => 1.0
         };
         var symbolTransform = new TransformGroup();
@@ -5195,11 +6320,29 @@ private void Redraw()
         group.RenderTransform = symbolTransform;
         group.RenderTransformOrigin = RelativePoint.TopLeft;
         Canvas.SetLeft(group, c.X - 50); Canvas.SetTop(group, c.Y - 32); SchematicCanvas.Children.Add(group);
-        if (c.Kind is ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay or ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P)
+        if (c.Kind == ComponentKind.DrawLine && !preview && !_simulator.IsRunning && _selectedComponentIds.Contains(c.Id))
+        {
+            var (ls, le) = GetDrawLineEndpoints(c);
+            foreach (var pt in new[] { ls, le })
+            {
+                var handle = new Ellipse
+                {
+                    Width = 9, Height = 9,
+                    Fill = Brush("#FEF3C7"),
+                    Stroke = Brush("#D97706"),
+                    StrokeThickness = 1.6,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(handle, pt.X - 4.5);
+                Canvas.SetTop(handle, pt.Y - 4.5);
+                SchematicCanvas.Children.Add(handle);
+            }
+        }
+        if (c.Kind is ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay or ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P)
         {
             var poleCount = c.Kind switch
             {
-                ComponentKind.Breaker1P => 1,
+                ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar => 1,
                 ComponentKind.Breaker1PN or ComponentKind.Breaker2P => 2,
                 ComponentKind.Rcd1PN => 2,
                 ComponentKind.Rcd3PN => 4,
@@ -5211,41 +6354,51 @@ private void Redraw()
                 _ => 4
             };
             var poleSpacing = ComponentTerminals.PoleSpacing;
-            var lastPoleCenter = 50 + poleSpacing * (poleCount - 1) / 2;
             var leftDist = c.Kind switch
             {
-                ComponentKind.Breaker1P => 44.0,
-                ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Rcd1PN => 52.0,
-                ComponentKind.Breaker3P => 62.0,
-                ComponentKind.Breaker3PN or ComponentKind.Rcd3PN => 72.0,
+                ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar => 34.0,
+                ComponentKind.Breaker1PN or ComponentKind.Breaker2P => 44.0,
+                ComponentKind.Breaker3P => 54.0,
+                ComponentKind.Breaker3PN => 64.0,
+                ComponentKind.Rcd1PN => 52.0,
+                ComponentKind.Rcd3PN => 72.0,
                 ComponentKind.ThermalRelay => 48.0,
-                _ => poleSpacing * (poleCount - 1) / 2.0 + 16.0 // Contactor2P/3P/4P
+                _ => poleSpacing * (poleCount - 1) / 2.0 + 16.0
             };
             var labelText = c.Kind is ComponentKind.ThermalRelay or ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P
                 ? (c.Tag.StartsWith('-') ? c.Tag : $"-{c.Tag}")
                 : c.Tag;
-            AddLeftSideLabel(c, labelText, leftDist, 9);
 
-            for (var pole = 0; pole < poleCount; pole++)
+            // У Unifilar цифры клемм не рисуются (как на образце)
+            if (c.Kind != ComponentKind.BreakerUnifilar)
             {
-                var isContactor = c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P;
-                var inTermId = isContactor ? $"P{pole + 1}in" : pole == 0 ? "Lin" : pole == 1 ? "Nin" : $"L{pole + 1}in";
-                var outTermId = isContactor ? $"P{pole + 1}out" : pole == 0 ? "Lout" : pole == 1 ? "Nout" : $"L{pole + 1}out";
-
-                if (c.Kind == ComponentKind.Breaker1P)
+                for (var pole = 0; pole < poleCount; pole++)
                 {
-                    inTermId = "L";
-                    outTermId = "R";
+                    var isContactor = c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P;
+                    var inTermId = isContactor ? $"P{pole + 1}in" : pole == 0 ? "Lin" : pole == 1 ? "Nin" : $"L{pole + 1}in";
+                    var outTermId = isContactor ? $"P{pole + 1}out" : pole == 0 ? "Lout" : pole == 1 ? "Nout" : $"L{pole + 1}out";
+
+                    if (c.Kind == ComponentKind.Breaker1P)
+                    {
+                        inTermId = "L";
+                        outTermId = "R";
+                    }
+
+                    var pIn = TerminalPosition(c, inTermId);
+                    var pOut = TerminalPosition(c, outTermId);
+
+                    var isHorizontal = c.Rotation % 180 != 0;
+                    var isNeutralPole = (c.Kind == ComponentKind.Breaker1PN && pole == 1) ||
+                                        (c.Kind == ComponentKind.Breaker3PN && pole == 3);
+                    var topNum = isNeutralPole ? "N" : (pole * 2 + 1).ToString();
+                    var botNum = isNeutralPole ? "N" : (pole * 2 + 2).ToString();
+
+                    AddUprightTerminalNumber(topNum, pIn, isHorizontal && pIn.X < c.X);
+                    AddUprightTerminalNumber(botNum, pOut, isHorizontal && pOut.X < c.X);
                 }
-
-                var pIn = TerminalPosition(c, inTermId);
-                var pOut = TerminalPosition(c, outTermId);
-
-                var isHorizontal = c.Rotation % 180 != 0;
-                AddUprightTerminalNumber((pole * 2 + 1).ToString(), pIn, isHorizontal && pIn.X < c.X);
-                AddUprightTerminalNumber((pole * 2 + 2).ToString(), pOut, isHorizontal && pOut.X < c.X);
             }
         }
+        
         if (c.Kind is ComponentKind.ThermalRelayAuxNO_NC)
             AddLeftSideLabel(c, $"-{c.Tag}", 50, 9);
         else if (c.Kind is ComponentKind.OverloadNO or ComponentKind.ThermalRelayAuxNC)
@@ -5275,6 +6428,48 @@ private void Redraw()
             AddLeftSideLabel(c, c.Tag, 44, 9);
         else if (c.Kind == ComponentKind.CrossoverSwitch)
             AddLeftSideLabel(c, c.Tag, 48, 9);
+        // Ручки для прямоугольника: 4 угла
+        if (c.Kind == ComponentKind.DrawRectangle && !preview && !_simulator.IsRunning && _selectedComponentIds.Contains(c.Id))
+        {
+            var bw = c.CustomWidth > 0 ? c.CustomWidth : 80;
+            var bh = c.CustomHeight > 0 ? c.CustomHeight : 50;
+            var corners = new[]
+            {
+                new Point(c.X - bw / 2.0, c.Y - bh / 2.0),
+                new Point(c.X + bw / 2.0, c.Y - bh / 2.0),
+                new Point(c.X + bw / 2.0, c.Y + bh / 2.0),
+                new Point(c.X - bw / 2.0, c.Y + bh / 2.0)
+            };
+            foreach (var pt in corners)
+            {
+                var handle = new Ellipse
+                {
+                    Width = 9, Height = 9, Fill = Brush("#FEF3C7"), Stroke = Brush("#D97706"),
+                    StrokeThickness = 1.6, IsHitTestVisible = false
+                };
+                Canvas.SetLeft(handle, pt.X - 4.5); Canvas.SetTop(handle, pt.Y - 4.5);
+                SchematicCanvas.Children.Add(handle);
+            }
+        }
+
+        // Ручки для круга / эллипса: ровно 2 точки (центр = перемещение, справа = масштаб)
+        if (c.Kind == ComponentKind.DrawEllipse && !preview && !_simulator.IsRunning && _selectedComponentIds.Contains(c.Id))
+        {
+            var ew = c.CustomWidth > 0 ? c.CustomWidth : 70;
+            var handles = new[]
+            {
+                new Point(c.X, c.Y),               // перемещение
+                new Point(c.X + ew / 2.0, c.Y)     // масштаб (пропорционально)
+            };
+
+            DrawSelectionHandle(handles[0]);
+            DrawSelectionHandle(handles[1]);
+        }
+
+        // Текст: один маркер для увеличения/уменьшения шрифта
+        if (c.Kind == ComponentKind.TextLabel && !preview && !_simulator.IsRunning && _selectedComponentIds.Contains(c.Id))
+            DrawSelectionHandle(GetTextResizeHandle(c));
+
         foreach (var terminal in ComponentTerminals.Get(c))
         {
             var p = TerminalPosition(c, terminal.Id);
@@ -5471,7 +6666,9 @@ private void ApplyZoomToSchematicText(Panel panel)
             for (var pole = 0; pole < poles; pole++)
             {
                 var x = contactorFirstX + contactorSpacing * pole;
-                var contactStroke = conductingPoles?.Contains(pole) == true ? Brush("#16A34A") : stroke;
+                var contactStroke = conductingPoles?.Contains(pole) == true
+                 ? Brush(_darkTheme ? "#EF4444" : "#DC2626")
+                 : stroke;
                 AddLine(group, x, 2, x, 20, contactStroke, 1.5);
                 DrawSwitchBlade(group, x, 20, 44, contactStroke, closed, 8, 1.5);
                 AddLine(group, x, 44, x, 62, contactStroke, 1.5);
@@ -5605,14 +6802,150 @@ private void ApplyZoomToSchematicText(Panel panel)
             Canvas.SetTop(group.Children[^1], 40);
             return;
         }
-        if (kind == ComponentKind.Breaker1P)
+        if (kind is ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN
+            or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN)
         {
-            AddLine(group, 50, 2, 50, 17, stroke, 1.7);
-            DrawSwitchBlade(group, 50, 17, 50, stroke, closed, 10, 1.7);
-            AddLine(group, 50, 50, 50, 62, stroke, 1.7);
-            DrawBreakerReleaseGlyph(group, 50, closed, 10, stroke);
+            var poleCount = kind switch
+            {
+                ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar => 1,
+                ComponentKind.Breaker1PN or ComponentKind.Breaker2P => 2,
+                ComponentKind.Breaker3P => 3,
+                _ => 4
+            };
+            var poleSpacing = ComponentTerminals.PoleSpacing; // 20 px
+            var breakerFirstX = 50.0 - poleSpacing * (poleCount - 1) / 2.0;
+            var breakerLastX = breakerFirstX + poleSpacing * (poleCount - 1);
+
+            // Привод слева: |---[+] и пунктир по ножам и в камеры
+            var handleX = breakerFirstX - 28.0;
+            var boxLeft = breakerFirstX - 24.0;
+            var boxMidX = boxLeft + 3.5;
+
+            AddLine(group, handleX, 16, handleX, 23, stroke, 1.4);
+            group.Children.Add(new Line
+            {
+                StartPoint = new Point(handleX, 19.5),
+                EndPoint = new Point(boxLeft, 19.5),
+                Stroke = stroke, StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 2.0, 1.8 }
+            });
+            group.Children.Add(new Rectangle
+            {
+                Width = 7, Height = 7,
+                Stroke = stroke, StrokeThickness = 1.3,
+                Fill = Brushes.Transparent
+            });
+            Canvas.SetLeft(group.Children[^1], boxLeft);
+            Canvas.SetTop(group.Children[^1], 16);
+            AddLine(group, boxLeft, 19.5, boxLeft + 7, 19.5, stroke, 1.1);
+            AddLine(group, boxMidX, 16, boxMidX, 23, stroke, 1.1);
+
+            // Горизонтальный пунктир от [+] до крайнего правого ножа
+            var lastBladeMidX = breakerLastX - (closed ? 1.0 : 3.5);
+            group.Children.Add(new Line
+            {
+                StartPoint = new Point(boxLeft + 7, 19.5),
+                EndPoint = new Point(lastBladeMidX, 19.5),
+                Stroke = stroke, StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 3.0, 2.0 }
+            });
+
+            // Вертикальный пунктир вниз + два отвода в тепловую и магнитную камеры
+            group.Children.Add(new Line
+            {
+                StartPoint = new Point(boxMidX, 23),
+                EndPoint = new Point(boxMidX, 50),
+                Stroke = stroke, StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 3.0, 2.0 }
+            });
+            group.Children.Add(new Line
+            {
+                StartPoint = new Point(boxMidX, 38),
+                EndPoint = new Point(breakerFirstX - 10, 38),
+                Stroke = stroke, StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 2.5, 1.8 }
+            });
+            group.Children.Add(new Line
+            {
+                StartPoint = new Point(boxMidX, 50),
+                EndPoint = new Point(breakerFirstX - 10, 50),
+                Stroke = stroke, StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 2.5, 1.8 }
+            });
+
+            for (var i = 0; i < poleCount; i++)
+            {
+                var x = breakerFirstX + i * poleSpacing;
+                var isNeutral = i == poleCount - 1 && kind is ComponentKind.Breaker1PN or ComponentKind.Breaker3PN;
+
+                // Верхний вывод + кружок контакта
+                AddLine(group, x, 2, x, 11, stroke, 1.5);
+                group.Children.Add(new Ellipse
+                {
+                    Width = 4.4, Height = 4.4,
+                    Stroke = stroke, StrokeThickness = 1.4,
+                    Fill = Brushes.Transparent
+                });
+                Canvas.SetLeft(group.Children[^1], x - 2.2);
+                Canvas.SetTop(group.Children[^1], 11);
+
+                // Подвижный нож
+                if (closed)
+                    AddLine(group, x - 2.2, 12.5, x, 28, stroke, 1.5);
+                else
+                    AddLine(group, x - 7.0, 11.5, x, 28, stroke, 1.5);
+
+                if (isNeutral)
+                {
+                    AddLine(group, x, 28, x, 62, stroke, 1.5);
+                }
+                else
+                {
+                    AddLine(group, x, 28, x, 32, stroke, 1.5);
+
+                    // Верхняя камера: тепловой расцепитель
+                    group.Children.Add(new Rectangle
+                    {
+                        Width = poleSpacing, Height = 12,
+                        Stroke = stroke, StrokeThickness = 1.3,
+                        Fill = Brushes.Transparent
+                    });
+                    Canvas.SetLeft(group.Children[^1], x - poleSpacing / 2.0);
+                    Canvas.SetTop(group.Children[^1], 32);
+
+                    group.Children.Add(new Polyline
+                    {
+                        Points = new PointCollection
+                        {
+                            new(x, 32), new(x, 35), new(x - 5, 35),
+                            new(x - 5, 41), new(x, 41), new(x, 44)
+                        },
+                        Stroke = stroke, StrokeThickness = 1.4
+                    });
+
+                    // Нижняя камера: магнитный расцепитель I>
+                    group.Children.Add(new Rectangle
+                    {
+                        Width = poleSpacing, Height = 12,
+                        Stroke = stroke, StrokeThickness = 1.3,
+                        Fill = Brushes.Transparent
+                    });
+                    Canvas.SetLeft(group.Children[^1], x - poleSpacing / 2.0);
+                    Canvas.SetTop(group.Children[^1], 44);
+
+                    AddLine(group, x - 4, 47, x - 4, 53, stroke, 1.3);
+                    group.Children.Add(new Polyline
+                    {
+                        Points = new PointCollection { new(x - 1, 47.5), new(x + 5, 50), new(x - 1, 52.5) },
+                        Stroke = stroke, StrokeThickness = 1.3
+                    });
+
+                    AddLine(group, x, 56, x, 62, stroke, 1.5);
+                }
+            }
             return;
         }
+        
         var count = kind switch
         {
             ComponentKind.Breaker1P or ComponentKind.SurgeProtector1P => 1,
@@ -5666,25 +6999,591 @@ private void ApplyZoomToSchematicText(Panel panel)
             }
             else
             {
-                DrawSwitchBlade(group, x, 17, 50, stroke, closed, 10, 1.7);
+                DrawSwitchBlade(group, x, 17, 50, stroke, closed, 15, 1.7);
                 var neutralPole = i == count - 1 && kind is ComponentKind.Breaker1PN or ComponentKind.Breaker3PN;
                 if (isMultiBreaker && !neutralPole)
                 {
-                    DrawBreakerReleaseGlyph(group, x, closed, 10, stroke);
+                    DrawBreakerReleaseGlyph(group, x, closed, 15, stroke);
                 }
             }
             if (!isThermal) AddLine(group, x, 50, x, 64, stroke, 1.7);
         }
     }
 
+
+    private void ComponentSearch_TextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (ClearSearchButton is not null)
+            ClearSearchButton.IsVisible = !string.IsNullOrEmpty(ComponentSearchBox?.Text);
+        RebuildComponentLibrary();
+    }
+    private void ClearSearch_Click(object? sender, RoutedEventArgs e)
+    {
+        if (ComponentSearchBox is not null)
+        {
+            ComponentSearchBox.Text = string.Empty;
+            TopLevel.GetTopLevel(this)?.FocusManager?.ClearFocus();
+        }
+    }
+
+    private void BuildPalette()
+    {
+        _palette.Clear();
+
+        // 1. Электропитание -> Однофазное
+        AddPalette("Фаза", ComponentKind.PowerPhase, "X1");
+        AddPalette("Нейтраль", ComponentKind.PowerNeutral, "X1");
+        AddPalette("Земля", ComponentKind.PowerEarth, "X1");
+        AddPalette("Фаза и нейтраль", ComponentKind.PowerPhaseNeutral, "X1");
+        AddPalette("Фаза, нейтраль и земля", ComponentKind.PowerPhaseNeutralEarth, "X1");
+
+        // 1. Электропитание -> Трёхфазное
+        AddPalette("Три фазы", ComponentKind.PowerThreePhase, "X1");
+        AddPalette("Три фазы и земля", ComponentKind.PowerThreePhaseEarth, "X1");
+        AddPalette("Три фазы и нейтраль", ComponentKind.PowerThreePhaseNeutral, "X1");
+        AddPalette("Три фазы, нейтраль и земля", ComponentKind.PowerThreePhaseNeutralEarth, "X1");
+
+        // 1. Электропитание -> Постоянное
+        AddPalette("Плюс DC", ComponentKind.PowerPlus, "XDC1");
+        AddPalette("Минус DC", ComponentKind.PowerMinus, "XDC1");
+        AddPalette("Земля DC", ComponentKind.PowerDcEarth, "XDC1");
+
+        // 2. Автоматы -> Предохранители
+        AddPalette("Предохранитель", ComponentKind.Fuse, "FU1");
+
+        // 2. Автоматы -> Автоматы (включая термореле)
+        AddPalette("Автомат 1P", ComponentKind.Breaker1P, "QF1");
+        AddPalette("Автомат 1P+N", ComponentKind.Breaker1PN, "QF2");
+        AddPalette("Автомат 2P", ComponentKind.Breaker2P, "QF3");
+        AddPalette("Автомат 3P", ComponentKind.Breaker3P, "QF4");
+        AddPalette("Автомат 3P+N", ComponentKind.Breaker3PN, "QF5");
+        AddPalette("Тепловое реле", ComponentKind.ThermalRelay, "F2");
+
+        // 2. Автоматы -> Дифф автоматы (УЗО)
+        AddPalette("УЗО 1P+N", ComponentKind.Rcd1PN, "QFD2");
+        AddPalette("УЗО 3P+N", ComponentKind.Rcd3PN, "QFD3");
+
+        // 3. Контакторы и переключатели -> Вспомогательные контакты
+        AddPalette("Контакт NC", ComponentKind.AuxContactNC, "K1");
+        AddPalette("Контакт NO", ComponentKind.AuxContactNO, "K1");
+        AddPalette("Контакт NO+NC", ComponentKind.AuxContactNO_NC, "K1");
+        AddPalette("CON contact", ComponentKind.ConContact, "K1");
+
+        // 3. Контакторы и переключатели -> Контакты таймера
+        AddPalette("Контакт таймера вкл. NO", ComponentKind.TimerOnContactNO, "KT1");
+        AddPalette("Контакт таймера вкл. NC", ComponentKind.TimerOnContactNC, "KT1");
+        AddPalette("Контакт таймера выкл. NO", ComponentKind.TimerOffContactNO, "KT1");
+        AddPalette("Контакт таймера выкл. NC", ComponentKind.TimerOffContactNC, "KT1");
+        AddPalette("Контакт таймера вкл/выкл", ComponentKind.TimerOnOffContactNO_NC, "KT1");
+
+        // 3. Контакторы и переключатели -> Контакты термореле
+        AddPalette("Термореле NO (97-98)", ComponentKind.OverloadNO, "F1");
+        AddPalette("Термореле NC (95-96)", ComponentKind.ThermalRelayAuxNC, "F2");
+        AddPalette("Термореле NC+NO (95-96/97-98)", ComponentKind.ThermalRelayAuxNO_NC, "F2");
+
+        // 3. Контакторы и переключатели -> Контакторы
+        AddPalette("Контактор 2-полюсный", ComponentKind.Contactor2P, "KM");
+        AddPalette("Контактор 3-полюсный", ComponentKind.Contactor3P, "KM");
+        AddPalette("Контактор 4-полюсный", ComponentKind.Contactor4P, "KM");
+
+        // 4. Моторы
+        AddPalette("Двигатель AC 3~", ComponentKind.AcMotor, "M2");
+        AddPalette("Двигатель AC 1~", ComponentKind.AcMotor1P, "M3");
+        AddPalette("Двигатель DC", ComponentKind.DcMotor, "M1");
+
+        // 5. Кнопки
+        AddPalette("Кнопка NO", ComponentKind.PushButtonNO, "S1");
+        AddPalette("Кнопка NC", ComponentKind.PushButtonNC, "S0");
+        AddPalette("Кнопка NO+NC", ComponentKind.PushButtonNO_NC, "S1");
+        AddPalette("Кнопка CON", ComponentKind.PushButtonCon, "S1");
+
+        AddPalette("Переключатель NO", ComponentKind.ToggleSwitchNO, "SA1");
+        AddPalette("Переключатель NC", ComponentKind.ToggleSwitchNC, "SA1");
+        AddPalette("Переключатель NO+NC", ComponentKind.ToggleSwitchNO_NC, "SA1");
+        AddPalette("Переключатель CON", ComponentKind.ToggleSwitchCon, "SA1");
+        AddPalette("Crossover switch", ComponentKind.CrossoverSwitch, "SA1");
+
+        AddPalette("Концевик NO", ComponentKind.LimitSwitchNO, "FC1");
+        AddPalette("Концевик NC", ComponentKind.LimitSwitchNC, "FC1");
+
+        // 6. Катушки
+        AddPalette("Катушка", ComponentKind.Coil, "K1");
+        AddPalette("Таймер задержки включения", ComponentKind.TimerOnDelay, "KT1");
+        AddPalette("Таймер задержки выключения", ComponentKind.TimerOffDelay, "KT1");
+        AddPalette("Таймер вкл/выкл", ComponentKind.TimerOnOffDelay, "KT1");
+        AddPalette("Лампа", ComponentKind.Lamp, "H1");
+        AddPalette("Лампа мигающая", ComponentKind.BlinkingLamp, "H2");
+        AddPalette("Звонок", ComponentKind.Bell, "HA1");
+        AddPalette("Сирена", ComponentKind.Siren, "HA2");
+
+        RebuildComponentLibrary();
+    }
+
+    private void AddPalette(string title, ComponentKind? kind, string tag, bool hasSubmenu = false)
+    {
+        _palette.Add(new PaletteItem(title, kind, tag, IsWire: kind is null));
+    }
+
+    private static readonly Dictionary<string, string[]> SearchAliases = new()
+    {
+        // 1-фазные элементы (цепи и мотор)
+        ["1~"] = new[] { "monofasico", "monofasica", "monofasicos", "1p", "1fase", "однофазный", "однофазная", "1-фазный", "одна фаза" },
+        ["1P"] = new[] { "monofasico", "monofasica", "1p", "однофазный", "однополюсный" },
+        ["Двигатель AC 1~"] = new[] { "monofasico", "monofasica", "motor 1~", "однофазный мотор", "однофазный двигатель" },
+        ["Фаза и нейтраль"] = new[] { "monofasico", "monofasica", "alimentacion monofasica", "однофазное питание", "фаза и ноль" },
+
+        // 3-фазные элементы
+        ["3~"] = new[] { "trifasico", "trifasica", "trifasicos", "3p", "трехфазный", "3-фазный" },
+        ["3P"] = new[] { "trifasico", "trifasica", "3p", "трехполюсный" },
+        ["Двигатель AC 3~"] = new[] { "trifasico", "trifasica", "motor 3~", "трехфазный мотор", "трехфазный двигатель" },
+
+        // Постоянный ток (DC)
+        ["DC"] = new[] { "dc", "direct current", "corriente continua", "постоянный", "постоянный ток" },
+        ["Двигатель DC"] = new[] { "motor dc", "motor continua", "двигатель постоянного тока" },
+
+        // Общие категории (без пересечений фазности!)
+        ["Таймер"] = new[] { "rele", "relé", "реле", "таймер", "timer", "temporizador", "tiempo", "retardo", "ton", "tof", "kt" },
+        ["Термореле"] = new[] { "termico", "térmico", "thermal", "overload", "тепловое реле", "термореле", "реле перегрузки" },
+        ["Тепловая защита"] = new[] { "termico", "térmico", "thermal", "overload", "тепловая защита" },
+        ["Катушка"] = new[] { "bobina", "coil", "катушка", "km" },
+        ["Контактор"] = new[] { "contactor", "контактор", "пускатель", "km" },
+        ["Автомат"] = new[] { "breaker", "disyuntor", "interruptor", "mcb", "qf", "автомат" },
+        ["Предохранитель"] = new[] { "fuse", "fusible", "предохранитель", "fu" },
+        ["УЗО"] = new[] { "rcd", "diferencial", "дифференциал", "узо" },
+        ["Кнопка"] = new[] { "button", "pulsador", "кнопка", "start", "stop" },
+        ["Переключатель"] = new[] { "switch", "interruptor", "conmutador", "cruzamiento", "переключатель" },
+        ["Концевик"] = new[] { "limit", "final de carrera", "концевик", "датчик", "fc" },
+        ["Звонок"] = new[] { "bell", "timbre", "звонок", "звук" },
+        ["Сирена"] = new[] { "siren", "sirena", "сирена", "звук", "тревога" },
+        ["Лампа"] = new[] { "lamp", "lampara", "lámpara", "luz", "лампа", "индикатор" },
+        ["Фаза"] = new[] { "phase", "fase", "фаза", "l1", "l2", "l3" },
+        ["Нейтраль"] = new[] { "neutral", "neutro", "нейтраль", "ноль" },
+        ["Земля"] = new[] { "earth", "ground", "tierra", "pe", "земля" }
+    };
+
+    private static string NormalizeSearchText(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return "";
+        var decomposed = input.ToLowerInvariant()
+            .Replace('ё', 'е')
+            .Replace('й', 'и')
+            .Normalize(System.Text.NormalizationForm.FormD);
+
+        var sb = new System.Text.StringBuilder(decomposed.Length);
+        foreach (var ch in decomposed)
+        {
+            var cat = System.Globalization.CharUnicodeInfo.GetUnicodeCategory(ch);
+            if (cat != System.Globalization.UnicodeCategory.NonSpacingMark)
+                sb.Append(ch);
+        }
+        return sb.ToString().Normalize(System.Text.NormalizationForm.FormC);
+    }
+
+    private static int LevenshteinDistance(string a, string b)
+    {
+        if (a.Length == 0) return b.Length;
+        if (b.Length == 0) return a.Length;
+        var prev = new int[b.Length + 1];
+        var curr = new int[b.Length + 1];
+        for (var j = 0; j <= b.Length; j++) prev[j] = j;
+
+        for (var i = 1; i <= a.Length; i++)
+        {
+            curr[0] = i;
+            for (var j = 1; j <= b.Length; j++)
+            {
+                var cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+            }
+            (prev, curr) = (curr, prev);
+        }
+        return prev[b.Length];
+    }
+
+   private int ScorePaletteSearch(PaletteItem item, string rawQuery)
+    {
+        var q = NormalizeSearchText(rawQuery);
+        if (string.IsNullOrEmpty(q)) return 0;
+
+        var tokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return 0;
+
+        var titleNorm = NormalizeSearchText(LocalizedPaletteTitle(item.Title));
+        var rawTitleNorm = NormalizeSearchText(item.Title);
+        var tagNorm = NormalizeSearchText(item.DefaultTag);
+
+        // Собираем все ключевые слова конкретного элемента
+        var keywords = new HashSet<string> { titleNorm, rawTitleNorm, tagNorm };
+        foreach (var word in titleNorm.Split(new[] { ' ', '-', '/', '(', ')', '+' }, StringSplitOptions.RemoveEmptyEntries))
+            keywords.Add(word);
+
+        foreach (var (prefix, aliases) in SearchAliases)
+        {
+            if (item.Title.Contains(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var alias in aliases)
+                    keywords.Add(NormalizeSearchText(alias));
+            }
+        }
+
+        // Если в запросе фраза целиком совпадает с названием
+        if (titleNorm == q || rawTitleNorm == q) return 0;
+        if (titleNorm.StartsWith(q, StringComparison.Ordinal)) return 1;
+        if (titleNorm.Contains(q, StringComparison.Ordinal)) return 2;
+
+        // Строгая AND-проверка: КАЖДЫЙ токен из запроса должен найти подтверждение в ключевых словах
+        var totalDistance = 0;
+        foreach (var token in tokens)
+        {
+            var tokenMatched = false;
+            var bestTokenDist = int.MaxValue;
+
+            foreach (var kw in keywords)
+            {
+                if (kw == token || kw.StartsWith(token, StringComparison.Ordinal))
+                {
+                    tokenMatched = true;
+                    bestTokenDist = 0;
+                    break;
+                }
+                if (kw.Contains(token, StringComparison.Ordinal))
+                {
+                    tokenMatched = true;
+                    bestTokenDist = Math.Min(bestTokenDist, 1);
+                }
+                else if (token.Length >= 4)
+                {
+                    var maxDiff = token.Length >= 6 ? 2 : 1;
+                    if (Math.Abs(kw.Length - token.Length) <= maxDiff)
+                    {
+                        var d = LevenshteinDistance(token, kw);
+                        if (d <= maxDiff)
+                        {
+                            tokenMatched = true;
+                            bestTokenDist = Math.Min(bestTokenDist, d + 2);
+                        }
+                    }
+                }
+            }
+
+            // Если хотя бы одно слово из запроса вообще не найдено — исключаем элемент
+            if (!tokenMatched)
+                return int.MaxValue;
+
+            totalDistance += bestTokenDist;
+        }
+
+        // Приоритет элементам, у которых слова запроса есть прямо в названии
+        var titleBonus = tokens.All(t => titleNorm.Contains(t, StringComparison.Ordinal)) ? 0 : 5;
+        return 10 + totalDistance + titleBonus;
+    }
+
+    private void RebuildComponentLibrary()
+    {
+        if (LibraryCategoriesPanel is null) return;
+        LibraryCategoriesPanel.Children.Clear();
+
+        var query = ComponentSearchBox?.Text?.Trim() ?? "";
+        var textFg = _darkTheme ? Brush("#E2E8F0") : Brush("#1E293B");
+        var mutedFg = _darkTheme ? Brush("#94A3B8") : Brush("#64748B");
+        var iconFg = _darkTheme ? Brush("#E2E8F0") : Brush("#010101");
+        var btnBg = _darkTheme ? Brush("#2A2F3A") : Brushes.White;
+        var cardBg = _darkTheme ? Brush("#1E242E") : Brush("#F8FAFC");
+        var cardBorder = _darkTheme ? Brush("#333B48") : Brush("#E2E8F0");
+
+        // Режим поиска (с диакритикой, ассоциациями и опечатками)
+        if (!string.IsNullOrEmpty(query))
+        {
+            var matches = _palette
+                .Where(item => item.Kind is not null)
+                .Select(item => (Item: item, Score: ScorePaletteSearch(item, query)))
+                .Where(x => x.Score < int.MaxValue)
+                .OrderBy(x => x.Score)
+                .ThenBy(x => LocalizedPaletteTitle(x.Item.Title))
+                .Select(x => x.Item)
+                .ToList();
+
+            if (matches.Count == 0)
+            {
+                LibraryCategoriesPanel.Children.Add(new TextBlock
+                {
+                    Text = L("Library_Nothing_Found"),
+                    Foreground = mutedFg,
+                    FontSize = 11.5,
+                    Margin = new Thickness(6, 8)
+                });
+                return;
+            }
+
+            foreach (var item in matches)
+                LibraryCategoriesPanel.Children.Add(CreateComponentButton(item, textFg, iconFg, btnBg));
+            return;
+        }
+
+        // Обычный режим: независимые раскрывающиеся категории
+        foreach (var cat in _categoryStates)
+        {
+            var container = new Border
+            {
+                Background = cardBg,
+                BorderBrush = cardBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(3, 2)
+            };
+
+            var stack = new StackPanel { Spacing = 2 };
+
+            var headerBtn = new Button
+            {
+                MinWidth = 0,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(5, 3),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(4),
+                Foreground = textFg,
+                Content = new TextBlock
+                {
+                    Text = $"{(cat.IsExpanded ? "▾" : "▸")}  {L(cat.LocKey)}",
+                    FontWeight = FontWeight.SemiBold,
+                    FontSize = 11.5,
+                    Foreground = textFg,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                }
+            };
+            var capturedCat = cat;
+            headerBtn.Click += (_, _) =>
+            {
+                capturedCat.IsExpanded = !capturedCat.IsExpanded;
+                RebuildComponentLibrary();
+            };
+            stack.Children.Add(headerBtn);
+
+            if (cat.IsExpanded)
+            {
+                if (string.IsNullOrEmpty(capturedCat.SelectedSubcategoryKey))
+                {
+                    // Показываем подкатегории (иконка + название)
+                    var subs = Subcategories.Where(s => s.Category == cat.CategoryKey);
+                    foreach (var sub in subs)
+                    {
+                        var icon = MiniSymbol(sub.IconKind, false);
+                        if (icon is Panel iconPanel && cat.CategoryKey is "Контакторы и переключатели" or "Кнопки")
+                            SetSymbolStrokeThicknessForDisplay(iconPanel, 1.4);
+                        ApplyIconForeground(icon, iconFg, btnBg);
+
+                        var row = new Grid
+                        {
+                            ColumnDefinitions = new ColumnDefinitions("Auto,*")
+                        };
+                        icon.RenderTransform = new ScaleTransform(0.82, 0.82);
+                        icon.Margin = new Thickness(0, 0, 6, 0);
+                        Grid.SetColumn(icon, 0);
+                        row.Children.Add(icon);
+
+                        var subLabel = new TextBlock
+                        {
+                            Text = L(sub.LocKey),
+                            Foreground = textFg,
+                            FontSize = 11,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            TextTrimming = TextTrimming.CharacterEllipsis
+                        };
+                        Grid.SetColumn(subLabel, 1);
+                        row.Children.Add(subLabel);
+
+                        var subBtn = new Button
+                        {
+                            HorizontalAlignment = HorizontalAlignment.Stretch,
+                            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                            MinWidth = 0,
+                            Padding = new Thickness(5, 2),
+                            Foreground = textFg,
+                            Content = row
+                        };
+                        ToolTip.SetTip(subBtn, L(sub.LocKey));
+
+                        var capturedSubKey = sub.Key;
+                        subBtn.Click += (_, _) =>
+                        {
+                            capturedCat.SelectedSubcategoryKey = capturedSubKey;
+                            RebuildComponentLibrary();
+                        };
+                        stack.Children.Add(subBtn);
+                    }
+                }
+                else
+                {
+                    // Выбрана подкатегория: кнопка "<" для возврата + её элементы
+                    var subDef = Subcategories.FirstOrDefault(s => s.Key == capturedCat.SelectedSubcategoryKey);
+
+                   var backHeader = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+                    var backBtn = new Button
+                    {
+                        Content = "‹",
+                        Width = 24,
+                        Height = 24,
+                        Padding = new Thickness(0),
+                        FontSize = 14,
+                        FontWeight = FontWeight.Bold,
+                        Foreground = textFg,
+                        HorizontalContentAlignment = HorizontalAlignment.Center,
+                        VerticalContentAlignment = VerticalAlignment.Center
+                    };
+                    backBtn.Classes.Add("pal");
+                    backBtn.Click += (_, _) =>
+                    {
+                        capturedCat.SelectedSubcategoryKey = null;
+                        RebuildComponentLibrary();
+                    };
+                    ToolTip.SetTip(backBtn, L("Back"));
+                    Grid.SetColumn(backBtn, 0);
+                    backHeader.Children.Add(backBtn);
+
+                    var subTitle = new TextBlock
+                    {
+                        Text = subDef is not null ? L(subDef.LocKey) : "",
+                        Foreground = _darkTheme ? Brush("#93C5FD") : Brush("#1D4ED8"), // подсветка кликабельного заголовка
+                        FontSize = 11.5,
+                        FontWeight = FontWeight.SemiBold,
+                        Margin = new Thickness(8, 0, 0, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Cursor = new Cursor(StandardCursorType.Hand)
+                    };
+                    subTitle.PointerPressed += (_, ev) =>
+                    {
+                        if (!ev.GetCurrentPoint(subTitle).Properties.IsLeftButtonPressed) return;
+                        capturedCat.SelectedSubcategoryKey = null;
+                        RebuildComponentLibrary();
+                        ev.Handled = true;
+                    };
+                    ToolTip.SetTip(subTitle, L("Back"));
+                    Grid.SetColumn(subTitle, 1);
+                    backHeader.Children.Add(subTitle);
+                    stack.Children.Add(backHeader);
+
+                    var items = _palette.Where(p => SubcategoryFor(p.Title) == capturedCat.SelectedSubcategoryKey);
+                    foreach (var item in items)
+                        stack.Children.Add(CreateComponentButton(item, textFg, iconFg, btnBg));
+                }
+            }
+
+            container.Child = stack;
+            LibraryCategoriesPanel.Children.Add(container);
+        }
+    }
+
+    private Button CreateComponentButton(PaletteItem item, IBrush textFg, IBrush iconFg, IBrush btnBg)
+    {
+        var symbol = MiniSymbol(item.Kind, item.IsWire);
+        if (symbol is Panel symbolPanel && SubcategoryFor(item.Title) is "Contacts_Aux" or "Contacts_Timer" or "Contacts_Thermal" or "Contacts_Contactor" or "Buttons_Push" or "Buttons_Switch" or "Buttons_Limit")
+            SetSymbolStrokeThicknessForDisplay(symbolPanel, 1.4);
+        ApplyIconForeground(symbol, iconFg, btnBg);
+
+        symbol.RenderTransform = new ScaleTransform(0.82, 0.82);
+        symbol.Margin = new Thickness(0, 0, 6, 0);
+
+        var body = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*")
+        };
+        Grid.SetColumn(symbol, 0);
+        body.Children.Add(symbol);
+
+        var itemLabel = new TextBlock
+        {
+            Text = LocalizedPaletteTitle(item.Title),
+            Foreground = textFg,
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        Grid.SetColumn(itemLabel, 1);
+        body.Children.Add(itemLabel);
+
+        var btn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            MinWidth = 0,
+            Padding = new Thickness(5, 2),
+            Foreground = textFg,
+            Content = body
+        };
+        ToolTip.SetTip(btn, LocalizedPaletteTitle(item.Title));
+
+        if (item.Kind is ComponentKind kind)
+        {
+            btn.AddHandler(InputElement.PointerPressedEvent, (object? _, PointerPressedEventArgs e) =>
+            {
+                if (!e.GetCurrentPoint(btn).Properties.IsLeftButtonPressed) return;
+                _paletteMouseDownPoint = e.GetPosition(btn);
+                _paletteDragItem = item;
+            }, RoutingStrategies.Tunnel);
+
+            btn.AddHandler(InputElement.PointerMovedEvent, async (object? _, PointerEventArgs e) =>
+            {
+                if (_simulator.IsRunning || !e.GetCurrentPoint(btn).Properties.IsLeftButtonPressed ||
+                    _paletteMouseDownPoint is not Point start || _paletteDragItem is null) return;
+                var current = e.GetPosition(btn);
+                if (Math.Abs(current.X - start.X) < 4 && Math.Abs(current.Y - start.Y) < 4) return;
+                var dragItem = _paletteDragItem;
+                _paletteMouseDownPoint = null;
+                _paletteDragItem = null;
+                _dragInFlight = dragItem;
+                DisableHandMode();
+                try
+                {
+                    var data = new DataObject();
+                    data.Set("circuitforge/palette-item", dragItem.Title);
+                    await DragDrop.DoDragDrop(e, data, DragDropEffects.Copy);
+                }
+                finally
+                {
+                    _dragInFlight = null;
+                    _dragOverCanvas = false;
+                    Redraw();
+                }
+            }, RoutingStrategies.Tunnel);
+
+            btn.Click += (_, _) =>
+            {
+                if (_simulator.IsRunning)
+                {
+                    StatusText.Text = L("Sim_Stop_First");
+                    return;
+                }
+                DisableHandMode();
+                _wireMode = false;
+                _wireStart = null;
+                ClearLineChain();
+                _drawingShapeStart = null;
+                _placingKind = kind;
+                _placingRotation = ComponentTerminals.IsPowerMarker(kind) ? 90 : 0;
+                _selected = null;
+                _selectedComponentIds.Clear();
+                _selectedWireId = null;
+                StatusText.Text = L("Preview_Status", LocalizedPaletteTitle(item.Title));
+                Redraw();
+            };
+        }
+
+        return btn;
+    }
+    
+
     private static void DrawSwitchBlade(Canvas group, double x, double upperY, double lowerY,
         IBrush stroke, bool closed, double openOffset, double thickness)
     {
         if (closed)
         {
+            const double closedOffset = 10.0;
             var topY = upperY - 3.0;
-            var topX = x - 7.0 * ((lowerY - topY) / (lowerY - upperY));
-            AddLine(group, x - 7, upperY, x, upperY, stroke, thickness);
+            var topX = x - closedOffset * ((lowerY - topY) / (lowerY - upperY));
+            AddLine(group, x - closedOffset, upperY, x, upperY, stroke, thickness);
             AddLine(group, topX, topY, x, lowerY, stroke, thickness);
         }
         else
@@ -5693,12 +7592,12 @@ private void ApplyZoomToSchematicText(Panel panel)
         }
     }
 
-    private static void DrawBreakerReleaseGlyph(Canvas group, double x, bool closed, double openOffset, IBrush stroke)
+   private static void DrawBreakerReleaseGlyph(Canvas group, double x, bool closed, double openOffset, IBrush stroke)
     {
         var openTripX = x - openOffset * ((50.0 - 28.0) / (50.0 - 20.0));
         var openMagnetX = x - openOffset * ((50.0 - 37.0) / (50.0 - 20.0));
-        var closedTripX = x - 7.0 * ((50.0 - 28.0) / (50.0 - 17.0));
-        var closedMagnetX = x - 7.0 * ((50.0 - 37.0) / (50.0 - 17.0));
+        var closedTripX = x - 10.0 * ((50.0 - 28.0) / (50.0 - 17.0));
+        var closedMagnetX = x - 10.0 * ((50.0 - 37.0) / (50.0 - 17.0));
 
         var tripX = closed ? closedTripX : openTripX;
         var magnetX = closed ? closedMagnetX : openMagnetX;
@@ -5724,11 +7623,6 @@ private void ApplyZoomToSchematicText(Panel panel)
             Points = new PointCollection { new(x - 41 + shift, 49), new(x - 36 + shift, 42), new(x - 33 + shift, 50) },
             Fill = stroke, Stroke = stroke, StrokeThickness = 0.8
         });
-    }
-    private void BackToSubcategories_Click(object? sender, RoutedEventArgs e)
-    {
-        if (!string.IsNullOrEmpty(_activeCategory))
-            FilterPalette(_activeCategory);
     }
 
     private static void ApplyIconForeground(object? element, IBrush fg, IBrush bg)
@@ -5760,21 +7654,7 @@ private void ApplyZoomToSchematicText(Panel panel)
                 ApplyIconForeground(child, fg, bg);
         }
     }
-    private void UpdateCategoryButtonsAppearance()
-    {
-        var btnBg = _darkTheme ? Brush("#2A2F3A") : Brushes.White;
-        var iconFg = _darkTheme ? Brush("#E2E8F0") : Brushes.Black;
 
-        foreach (var button in CategoryPanel.Children.OfType<Button>())
-        {
-            button.Classes.Set("selected", false);
-            button.ClearValue(BackgroundProperty);
-            button.ClearValue(BorderBrushProperty);
-            button.BorderThickness = new Thickness(1);
-            button.Opacity = 1.0;
-            ApplyIconForeground(button.Content, iconFg, btnBg);
-        }
-    }
 
     private static void DrawContactSymbol(
         Canvas group,
@@ -5963,10 +7843,10 @@ private void ApplyZoomToSchematicText(Panel panel)
         }
         AddLine(group, 50, 2, 50, 12, stroke, 2.2);
         AddLine(group, 40, 12, 60, 12, stroke, 2.2);
-        AddTerminalNumber(group, "1", 6, 12, stroke);
-        AddTerminalNumber(group, "2", 6, 48, stroke);
-        AddTerminalNumber(group, "3", 87, 12, stroke);
-        AddTerminalNumber(group, "4", 87, 48, stroke);
+        AddTerminalNumber(group, "1", 4, 2, stroke);
+        AddTerminalNumber(group, "2", 4, 48, stroke);
+        AddTerminalNumber(group, "3", 88, 2, stroke);
+        AddTerminalNumber(group, "4", 88, 48, stroke);
     }
 
     private static void DrawChangeoverContact(Canvas group, IBrush stroke, bool energized, bool isButton = false, bool pressed = false)
@@ -6033,13 +7913,6 @@ private void ApplyZoomToSchematicText(Panel panel)
         return line;
     }
 
-    private sealed record CurrentFlowDotVisual(
-        Ellipse Element,
-        IReadOnlyList<(Point Start, Point End, double Length)> Segments,
-        double TotalLength,
-        double BaseDistance,
-        bool Forward);
-
     private sealed record BlinkingLampVisual(
         Guid ComponentId,
         Ellipse Halo,
@@ -6051,6 +7924,7 @@ private void ApplyZoomToSchematicText(Panel panel)
 
     private static string FriendlyName(ComponentKind kind) => L(kind switch
     {
+        ComponentKind.BreakerUnifilar => "Comp_BreakerUnifilar",
         ComponentKind.Bell => "Comp_Bell",
         ComponentKind.Siren => "Comp_Siren",
         ComponentKind.Fuse => "Comp_Fuse",
@@ -6196,23 +8070,99 @@ private void ApplyZoomToSchematicText(Panel panel)
    
 private void UpdateSimulationButtons()
 {
-    SimIndicatorDot.Fill = Brush(_simulator.IsRunning ? "#22C55E" : "#94A3B8");
-    SimIndicatorText.Text = L(_simulator.IsRunning ? "Sim_Badge_Running" : "Sim_Badge_Stopped");
     RunButton.IsVisible = !_simulator.IsRunning;
     StopButton.IsVisible = _simulator.IsRunning;
 
     RunButton.IsEnabled = !_simulator.IsRunning;
     StopButton.IsEnabled = _simulator.IsRunning;
 
+    if (_simulator.IsRunning)
+    {
+        if (SimIndicatorDot is not null)
+            SimIndicatorDot.Fill = Brush("#22C55E");
+        if (SimIndicatorGlow is not null)
+            SimIndicatorGlow.Fill = Brush("#22C55E");
+        if (SimIndicatorText is not null)
+        {
+            SimIndicatorText.Text = L("Sim_Badge_Running");
+            SimIndicatorText.Foreground = Brush(_darkTheme ? "#4ADE80" : "#16A34A");
+        }
+        _simPulsePhase = 0;
+        _simPulseTimer.Start();
+    }
+    else
+    {
+        _simPulseTimer.Stop();
+        ResetSimIndicator();
+    }
+
     StatusText.Text = _simulator.IsRunning
         ? _simulator.Message
         : L("Sim_Stopped");
 }
 
+private void UpdateSimPulse()
+{
+    if (!_simulator.IsRunning)
+    {
+        _simPulseTimer.Stop();
+        ResetSimIndicator();
+        return;
+    }
 
-    private void Run_Click(object sender, RoutedEventArgs e)
+    _simPulsePhase = (_simPulsePhase + 0.17) % (Math.PI * 2.0);
+    var t = (Math.Sin(_simPulsePhase) + 1.0) / 2.0;
+
+    if (SimIndicatorGlow is not null)
+    {
+        SimIndicatorGlow.Opacity = 0.10 + 0.55 * t;
+        if (SimIndicatorGlow.RenderTransform is ScaleTransform st)
+        {
+            var scale = 0.85 + 0.50 * t;
+            st.ScaleX = scale;
+            st.ScaleY = scale;
+        }
+    }
+
+    if (SimIndicatorDot is not null)
+    {
+        SimIndicatorDot.Opacity = 0.75 + 0.25 * t;
+    }
+}
+
+private void ResetSimIndicator()
+{
+    if (SimIndicatorGlow is not null)
+    {
+        SimIndicatorGlow.Opacity = 0;
+        if (SimIndicatorGlow.RenderTransform is ScaleTransform st)
+        {
+            st.ScaleX = 1.0;
+            st.ScaleY = 1.0;
+        }
+    }
+    if (SimIndicatorDot is not null)
+    {
+        SimIndicatorDot.Opacity = 1.0;
+        SimIndicatorDot.Fill = Brush("#94A3B8");
+    }
+    if (SimIndicatorText is not null)
+    {
+        SimIndicatorText.Text = L("Sim_Badge_Stopped");
+        SimIndicatorText.Foreground = Brush("#94A3B8");
+    }
+}
+
+
+   private void Run_Click(object sender, RoutedEventArgs e)
     {
         _placingKind = null; _wireMode = false; _wireStart = null;
+        ClearLineChain();
+        _drawingShapeStart = null;
+        _stickyShortCircuitMessage = null;
+        _shortCircuitCalloutDismissed = false;
+        if (ShortCircuitCallout is not null) ShortCircuitCallout.IsVisible = false;
+
         _simulator.Start(_project);
         _blinkOn = true;
         _currentDotOffset = 0;
@@ -6220,18 +8170,30 @@ private void UpdateSimulationButtons()
         _blinkTimer.Start();
         _currentFlowTimer.Start();
         _timerSimTimer.Start();
-        UpdateSimulationButtons(); Redraw();
+        UpdateSimulationButtons();
+        Redraw();
+        CheckAndNotifyShortCircuit();
         StatusText.Text = _simulator.Message;
     }
 
     private void Stop_Click(object sender, RoutedEventArgs e)
     {
         if (_pressedButtonId is Guid id) _simulator.SetButtonsByTag(id, false, _project);
-        _pressedButtonId = null; ReleaseCapture();
-        _simulator.Stop(); UpdateSimulationButtons(); Redraw();
-        _blinkTimer.Stop(); _blinkOn = true;
-        _currentFlowTimer.Stop(); _currentDotOffset = 0;
+        _pressedButtonId = null;
+        ReleaseCapture();
+        _simulator.Stop();
+
+        _stickyShortCircuitMessage = null;
+        _shortCircuitCalloutDismissed = false;
+        if (ShortCircuitCallout is not null) ShortCircuitCallout.IsVisible = false;
+
+        UpdateSimulationButtons();
+        Redraw();
+        _blinkTimer.Stop();
+        _blinkOn = true;
+        _currentFlowTimer.Stop();
         _timerSimTimer.Stop();
+        _currentDotOffset = 0;
         _currentFlowTickCount = 0;
         StatusText.Text = L("Sim_Stopped_Edit_Ready");
     }
@@ -6260,67 +8222,74 @@ private void UpdateSimulationButtons()
 
     private void SetTheme(bool dark)
     {
-        var btnBg = dark ? Brush("#2A2F3A") : Brushes.White;
-        var iconFg = dark ? Brush("#E2E8F0") : Brush("#010101");
+        var btnBg = dark ? Brush("#2E3440") : Brushes.White;
 
         Resources["ToolBtnBg"] = btnBg;
         Resources["ToolBtnHoverBg"] = dark ? Brush("#3B4252") : Brush("#EFF6FF");
-        Resources["ToolBtnBorder"] = dark ? Brush("#444C56") : Brush("#CBD5E1");
+        Resources["ToolBtnBorder"] = dark ? Brush("#434C5E") : Brush("#CBD5E1");
         Resources["ToolBtnHoverBorder"] = Brush("#60A5FA");
 
-        LeftToolbarBorder.Background = dark ? Brush("#171717") : Brushes.White;
-        LeftToolbarBorder.BorderBrush = dark ? Brush("#404040") : Brush("#D6DEE9");
-        BackToSubcategoriesButton.Foreground = dark ? Brush("#E2E8F0") : Brush("#334155");
+        LeftToolbarBorder.Background = dark ? Brush("#252932") : Brushes.White;
+        LeftToolbarBorder.BorderBrush = dark ? Brush("#353B48") : Brush("#D6DEE9");
 
-        foreach (var btn in SubcategoryPanel.Children.OfType<Button>())
-            ApplyIconForeground(btn.Content, iconFg, btnBg);
-
-        foreach (var btn in PalettePanel.Children.OfType<StackPanel>().SelectMany(p => p.Children.OfType<Button>()))
-            ApplyIconForeground(btn.Content, iconFg, btnBg);
-        var trayBg = dark ? Brush("#262626") : Brush("#F1F5F9");
-        SubcategoryRow.Background = trayBg;
-        PaletteRow.Background = trayBg;
         _darkTheme = dark;
         if (Application.Current is { } app) app.RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
-        if (_activeCategory is not null) FilterPalette(_activeCategory);
-        Background = dark ? Brushes.Black : Brush("#F3F6FA");
+        Background = dark ? Brush("#181A1F") : Brush("#F3F6FA");
         ThemeIconText.Text = dark ? "☼" : "☾";
+        ComponentLibraryBorder.Background = dark ? Brush("#252932") : Brushes.White;
+        ComponentLibraryBorder.BorderBrush = dark ? Brush("#353B48") : Brush("#D6DEE9");
+        LibraryTitleText.Foreground = dark ? Brush("#F8FAFC") : Brush("#1E293B");
+        UpdateCollapsedLibraryText();
+        ComponentSearchBox.Classes.Set("lightSearch", !dark);
+        if (CollapseLibraryIcon is not null)
+            CollapseLibraryIcon.Foreground = dark ? Brush("#94A3B8") : Brush("#64748B");
+        if (ExpandLibraryIcon is not null)
+            ExpandLibraryIcon.Foreground = dark ? Brush("#94A3B8") : Brush("#64748B");
+        UpdateLibraryToggleUi();
+        RebuildComponentLibrary();
         ThemeIconText.Foreground = dark ? Brush("#FBBF24") : Brush("#64748B");
-        ThemeToggleButton.Background = dark ? Brush("#111827") : Brushes.White;
-        ThemeToggleButton.BorderBrush = dark ? Brush("#334155") : Brush("#DCE4EF");
-        TopBar.Background = dark ? Brush("#171717") : Brushes.White;
-        TopBar.BorderBrush = dark ? Brush("#404040") : Brush("#D9E1EC");
+        ThemeToggleButton.Background = dark ? Brush("#2E3440") : Brushes.White;
+        ThemeToggleButton.BorderBrush = dark ? Brush("#434C5E") : Brush("#DCE4EF");
+        TopBar.Background = dark ? Brush("#252932") : Brushes.White;
+        TopBar.BorderBrush = dark ? Brush("#353B48") : Brush("#D9E1EC");
         FileMenuButton.Foreground = dark ? Brushes.White : Brush("#172033");
-        LanguageButton.Background = dark ? Brush("#1E293B") : Brushes.White;
+        LanguageButton.Background = dark ? Brush("#2E3440") : Brushes.White;
         LanguageButton.Foreground = dark ? Brushes.White : Brush("#334155");
-        LanguageButton.BorderBrush = dark ? Brush("#334155") : Brush("#DCE4EF");
-        ToolboxBorder.Background = dark ? Brush("#202020") : Brushes.White;
-        ToolboxBorder.BorderBrush = dark ? Brush("#404040") : Brush("#D9E1EC");
-        UpdateCategoryButtonsAppearance();
-        SubcategoryRow.BorderBrush = dark ? Brush("#404040") : Brush("#E2E8F0");
-        ViewportBorder.Background = dark ? Brushes.Black : Brushes.White;
-        ViewportBorder.BorderBrush = dark ? Brush("#262626") : Brush("#D6DEE9");
-        WorkAreaBadge.Background = dark ? Brush("#1E293B") : Brush("#F1F5F9");
-        WorkAreaLabel.Foreground = dark ? Brush("#CBD5E1") : Brush("#64748B");
-        StatusBar.Background = dark ? Brush("#171717") : Brushes.White;
-        StatusBar.BorderBrush = dark ? Brush("#404040") : Brush("#D9E1EC");
+        LanguageButton.BorderBrush = dark ? Brush("#434C5E") : Brush("#DCE4EF");
+        ViewportBorder.Background = dark ? Brush("#1E2127") : Brushes.White;
+        ViewportBorder.BorderBrush = dark ? Brush("#353B48") : Brush("#D6DEE9");
+        StatusBar.Background = dark ? Brush("#252932") : Brushes.White;
+        StatusBar.BorderBrush = dark ? Brush("#353B48") : Brush("#D9E1EC");
         StatusText.Foreground = dark ? Brush("#CBD5E1") : Brush("#64748B");
-        SchematicCanvas.Background = dark ? Brushes.Black : Brushes.White;
-        Viewport.Background = dark ? Brushes.Black : Brushes.White;
+        if (SimIndicatorText is not null)
+        {
+            if (_simulator.IsRunning)
+                SimIndicatorText.Foreground = dark ? Brush("#4ADE80") : Brush("#16A34A");
+            else
+                SimIndicatorText.Foreground = Brush("#94A3B8");
+        }
+        SchematicCanvas.Background = dark ? Brush("#1E2127") : Brushes.White;
+        Viewport.Background = dark ? Brush("#1E2127") : Brushes.White;
         var toolFg = dark ? Brush("#E2E8F0") : Brush("#334155");
+        if (ToggleToolbarIcon is not null)
+            ToggleToolbarIcon.Foreground = dark ? Brush("#E2E8F0") : Brush("#64748B");
+        if (DockSideIcon is not null)
+            DockSideIcon.Foreground = dark ? Brush("#E2E8F0") : Brush("#64748B");
+        TextToolButton.Foreground = toolFg;
+        RectToolButton.Foreground = toolFg;
+        CircleToolButton.Foreground = toolFg;
+        LineToolButton.Foreground = toolFg;
         UndoToolbarButton.Foreground = toolFg;
         RotateToolbarButton.Foreground = toolFg;
         DeleteToolbarButton.Foreground = toolFg;
-        ZoomInButton.Foreground = toolFg;
-        ZoomOutButton.Foreground = toolFg;
         ZoomInButton.Foreground = toolFg;
         ZoomOutButton.Foreground = toolFg;
         UpdateHandToolAppearance();
         NewTabButton.Foreground = dark ? Brush("#CBD5E1") : Brush("#64748B");
         if (this.FindControl<Border>("TabsBarBorder") is { } tabsBar)
         {
-            tabsBar.Background = dark ? Brush("#1A1A1A") : Brush("#F8FAFC");
-            tabsBar.BorderBrush = dark ? Brush("#333333") : Brush("#E2E8F0");
+            tabsBar.Background = dark ? Brush("#20242C") : Brush("#F8FAFC");
+            tabsBar.BorderBrush = dark ? Brush("#353B48") : Brush("#E2E8F0");
         }
         RebuildTabs();
         _gridCount = -1;
@@ -6335,6 +8304,7 @@ private void UpdateSimulationButtons()
     {
         var key = title switch
         {
+            "Автомат Unifilar" => "Comp_BreakerUnifilar",
             "Звонок" => "Comp_Bell",
             "Сирена" => "Comp_Siren",
             "Предохранитель" => "Comp_Fuse",
@@ -6390,23 +8360,25 @@ private void UpdateSimulationButtons()
         ToolTip.SetTip(RotateToolbarButton, L("Tool_Rotate"));
         ToolTip.SetTip(DeleteToolbarButton, L("Tool_Delete"));
         ToolTip.SetTip(WireColorToolbarButton, L("Tool_WireColor"));
+        ToolTip.SetTip(TextToolButton, L("Tool_Text"));
+        ToolTip.SetTip(RectToolButton, L("Tool_Rect"));
+        ToolTip.SetTip(CircleToolButton, L("Tool_Circle"));
+        ToolTip.SetTip(LineToolButton, L("Tool_Line"));
         ToolTip.SetTip(NewTabButton, L("Tab_New"));
+        LibraryTitleText.Text = L("Library_Title");
+        UpdateCollapsedLibraryText();
+        ComponentSearchBox.Watermark = L("Library_Search_Watermark");
+        UpdateLibraryToggleUi();
+        RebuildComponentLibrary();
         SimIndicatorText.Text = L(_simulator.IsRunning ? "Sim_Badge_Running" : "Sim_Badge_Stopped");
         ToolTip.SetTip(LanguageButton, L("Menu_Language"));
 
         var categoryKeys = new[] { "Cat_Power", "Cat_Breakers", "Cat_Contactors", "Cat_Motors", "Cat_Buttons", "Cat_Coils", "Cat_Relays" };
-        var categories = CategoryPanel.Children.OfType<Button>().ToArray();
-        foreach (var btn in SubcategoryPanel.Children.OfType<Button>())
-        if (btn.Tag is string subKey && Subcategories.FirstOrDefault(s => s.Key == subKey) is { } sub)
-            ToolTip.SetTip(btn, L(sub.LocKey));
-        for (var i = 0; i < Math.Min(categoryKeys.Length, categories.Length); i++)
-            ToolTip.SetTip(categories[i], L(categoryKeys[i]));
-        foreach (var button in PalettePanel.Children.OfType<StackPanel>().SelectMany(p => p.Children.OfType<Button>()))
-            if (button.Tag is string title) ToolTip.SetTip(button, LocalizedPaletteTitle(title));
 
-        RunButton.Content = $"▶ {L("Run")}";
-        StopButton.Content = $"■ {L("Stop")}";
-        WorkAreaLabel.Text = L("Work_Area");
+        if (RunButtonText is not null) RunButtonText.Text = L("Run");
+        if (StopButtonText is not null) StopButtonText.Text = L("Stop");
+        ToolTip.SetTip(RunButton, L("Run"));
+        ToolTip.SetTip(StopButton, L("Stop"));
 
         if (_simulator.IsRunning)
         {
@@ -6434,6 +8406,7 @@ private void UpdateSimulationButtons()
     {
         await SaveProjectAsync();
     }
+
 
     private async Task<bool> SaveProjectAsync()
     {
@@ -6602,12 +8575,10 @@ private void UpdateSimulationButtons()
             {
                 var listed = string.Join(Environment.NewLine, unsupportedCadParts.Take(12));
                 var suffix = unsupportedCadParts.Length > 12 ? L("Unsupported_More", unsupportedCadParts.Length - 12) : "";
-                await ShowMessageAsync(L("Unsupported_Title"), L("Unsupported_Body", listed) + suffix);
             }
         }
         catch (Exception ex)
         {
-            await ShowMessageAsync(L("Open_Error_Title"), L("Open_Error_Body", ex.Message));
         }
     }
     private static bool IsCadSimuFile(string path)

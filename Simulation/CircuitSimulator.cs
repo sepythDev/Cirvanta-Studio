@@ -58,8 +58,11 @@ public sealed class CircuitSimulator
 
     public bool IsRunning { get; private set; }
     public bool HasShortCircuit { get; private set; }
+    public string? ShortCircuitDetails { get; private set; }
     private readonly List<(double X, double Y)> _shortCircuitPoints = new();
     public IReadOnlyList<(double X, double Y)> ShortCircuitPoints => _shortCircuitPoints;
+    public HashSet<Guid> ShortCircuitWireIds { get; } = new();
+    public HashSet<Guid> ShortCircuitComponentIds { get; } = new();
     public string Message { get; private set; } = LocalizationService.Get("Sim_Stopped");
 
     private static bool IsTimer(ComponentKind kind) =>
@@ -87,6 +90,9 @@ public sealed class CircuitSimulator
 
     public void Start(ProjectDocument project)
     {
+        ShortCircuitWireIds.Clear(); 
+        ShortCircuitComponentIds.Clear();
+        ShortCircuitDetails = null;
         _blownFuses.Clear();
         _pressedButtons.Clear();
         _switchClosed.Clear();
@@ -130,6 +136,9 @@ public sealed class CircuitSimulator
 
     public void Stop()
     {
+        ShortCircuitWireIds.Clear();
+        ShortCircuitComponentIds.Clear();
+        ShortCircuitDetails = null;
         IsRunning = false;
         _pressedButtons.Clear();
         _timerStates.Clear();
@@ -191,7 +200,7 @@ public sealed class CircuitSimulator
             or ComponentKind.OverloadNO or ComponentKind.ThermalRelayAuxNC or ComponentKind.ThermalRelayAuxNO_NC => _auxClosed.GetValueOrDefault(id),
         ComponentKind.ConContact => _conSwitchedToNo.GetValueOrDefault(id),
         ComponentKind.OverloadNC => !_overloadTripped.GetValueOrDefault(id),
-        ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay => _protectiveClosed.GetValueOrDefault(id),
+        ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay => _protectiveClosed.GetValueOrDefault(id),
         _ => false
     };
     public double GetTerminalVoltage(Guid componentId, string terminalId) => _terminalVoltages.GetValueOrDefault(VoltageKey(componentId, terminalId));
@@ -453,6 +462,9 @@ public sealed class CircuitSimulator
 
     private void Solve(ProjectDocument project)
     {
+        ShortCircuitWireIds.Clear(); 
+        ShortCircuitComponentIds.Clear();
+        ShortCircuitDetails = null;
         HasShortCircuit = false;
         _energizedWires.Clear();
         _currentWires.Clear();
@@ -482,12 +494,27 @@ public sealed class CircuitSimulator
             {
                 HasShortCircuit = true;
                 activeSourceShort = true;
+                ShortCircuitComponentIds.Add(source.Id);
                 var shortPair = liveTerminals.Select((terminal, index) => (terminal, root: liveRoots[index]))
                     .FirstOrDefault(item => item.root == neutralRoot);
                 if (shortPair.terminal is not null)
-                    AddShortCircuitPoint(FindWirePathMidpoint(project, new TerminalNode(source.Id, shortPair.terminal), new TerminalNode(source.Id, "R")));
+                {
+                    var liveNode = new TerminalNode(source.Id, shortPair.terminal);
+                    var neutralNode = new TerminalNode(source.Id, "R");
+                    AddShortCircuitPoint(FindWirePathMidpoint(project, liveNode, neutralNode));
+                    foreach (var wid in FindWirePathIds(project, liveNode, neutralNode))
+                        ShortCircuitWireIds.Add(wid);
+                    ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Source_LN", source.Tag, shortPair.terminal, "R");
+                }
                 else if (liveTerminals.Count > 1)
-                    AddShortCircuitPoint(FindWirePathMidpoint(project, new TerminalNode(source.Id, liveTerminals[0]), new TerminalNode(source.Id, liveTerminals[1])));
+                {
+                    var nodeA = new TerminalNode(source.Id, liveTerminals[0]);
+                    var nodeB = new TerminalNode(source.Id, liveTerminals[1]);
+                    AddShortCircuitPoint(FindWirePathMidpoint(project, nodeA, nodeB));
+                    foreach (var wid in FindWirePathIds(project, nodeA, nodeB))
+                        ShortCircuitWireIds.Add(wid);
+                    ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Source_PP", source.Tag, liveTerminals[0], liveTerminals[1]);
+                }
             }
         }
         if (activeSourceShort)
@@ -610,18 +637,39 @@ public sealed class CircuitSimulator
         }
         foreach (var c in project.Components)
         {
+            if (c.Kind is ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC
+                or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC
+                or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC
+                or ComponentKind.TimerOnOffContactNO_NC or ComponentKind.OverloadNO)
+                _auxClosed[c.Id] = IsAuxContactClosed(project, c);
+            else if (c.Kind == ComponentKind.ThermalRelayAuxNC)
+                _auxClosed[c.Id] = IsAuxContactClosed(project, new ComponentModel { Id = c.Id, Kind = ComponentKind.AuxContactNC, Tag = c.Tag });
+            else if (c.Kind == ComponentKind.ThermalRelayAuxNO_NC)
+                _auxClosed[c.Id] = IsThermalRelayTripped(project, c.Tag);
+            else if (c.Kind == ComponentKind.ConContact)
+                _conSwitchedToNo[c.Id] = IsAuxContactClosed(project, c);
+        }
+
+        foreach (var c in project.Components)
+        {
             _componentEnergized[c.Id] = c.Kind switch
             {
                 ComponentKind.Coil => _coilEnergized.GetValueOrDefault(c.Id),
                 ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay => _timerStates.TryGetValue(c.Id, out var ts) && (ts.CoilPowered || ts.OutputActive),
                 ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P => IsLoadPowered(c, result, project),
-                ComponentKind.PushButtonNO => _pressedButtons.GetValueOrDefault(c.Id),
-                ComponentKind.PushButtonNC => !_pressedButtons.GetValueOrDefault(c.Id),
-                ComponentKind.PushButtonNO_NC => _pressedButtons.GetValueOrDefault(c.Id),
-                ComponentKind.PushButtonCon => _pressedButtons.GetValueOrDefault(c.Id),
-                ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC => _switchClosed.GetValueOrDefault(c.Id),
-                ComponentKind.ToggleSwitchNO_NC or ComponentKind.ToggleSwitchCon or ComponentKind.CrossoverSwitch => _switchClosed.GetValueOrDefault(c.Id),
-                ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay or ComponentKind.OverloadNC or ComponentKind.OverloadNO or ComponentKind.ThermalRelayAuxNC or ComponentKind.ThermalRelayAuxNO_NC or ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC or ComponentKind.ConContact or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC or ComponentKind.TimerOnOffContactNO_NC => HasLiveTerminalVoltage(c),
+                ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P => IsContactorClosed(c.Id, project),
+
+                ComponentKind.PushButtonNO => _pressedButtons.GetValueOrDefault(c.Id) && HasLiveTerminalVoltage(c),
+                ComponentKind.PushButtonNC => !_pressedButtons.GetValueOrDefault(c.Id) && HasLiveTerminalVoltage(c),
+                ComponentKind.LimitSwitchNO or ComponentKind.LimitSwitchNC or ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC => _switchClosed.GetValueOrDefault(c.Id) && HasLiveTerminalVoltage(c),
+                ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay or ComponentKind.Fuse => _protectiveClosed.GetValueOrDefault(c.Id) && HasLiveTerminalVoltage(c),
+                ComponentKind.OverloadNC => !_overloadTripped.GetValueOrDefault(c.Id) && HasLiveTerminalVoltage(c),
+                ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.OverloadNO or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC => IsAuxContactClosed(project, c) && HasLiveTerminalVoltage(c),
+                ComponentKind.ThermalRelayAuxNC => IsAuxContactClosed(project, new ComponentModel { Id = c.Id, Kind = ComponentKind.AuxContactNC, Tag = c.Tag }) && HasLiveTerminalVoltage(c),
+
+
+                ComponentKind.PushButtonNO_NC or ComponentKind.PushButtonCon or ComponentKind.ToggleSwitchNO_NC or ComponentKind.ToggleSwitchCon or ComponentKind.CrossoverSwitch or ComponentKind.AuxContactNO_NC or ComponentKind.ConContact or ComponentKind.ThermalRelayAuxNO_NC or ComponentKind.TimerOnOffContactNO_NC => HasLiveTerminalVoltage(c),
+
                 _ when ComponentTerminals.IsPowerMarker(c.Kind) => HasLiveTerminalVoltage(c),
                 ComponentKind.AcSupply or ComponentKind.Supply24V => _sourceEnabled.GetValueOrDefault(c.Id),
                 _ => false
@@ -1087,13 +1135,51 @@ public sealed class CircuitSimulator
         {
             if (!HasLowResistanceShort(live, neutral)) return;
             HasShortCircuit = true;
-            if (_shortCircuitPoints.Count == 0)
+
+            // Ищем элемент аварии (исключая автоматы, УЗО и предохранители, которые просто пропускают ток)
+            var faultComponent = resistors
+                .Where(r => r.R <= 0.5)
+                .Where(r => shortUnion.Find(r.A) == shortUnion.Find(live))
+                .Select(r => project.Components.FirstOrDefault(c => c.Id == r.A.ComponentId))
+                .FirstOrDefault(c => c is not null && !IsProtective(c.Kind));
+
+            if (faultComponent is not null)
+                ShortCircuitComponentIds.Add(faultComponent.Id);
+
+            // Ищем провод непосредственного короткого замыкания между двумя потенциалами
+            var directShortWire = project.Wires.FirstOrDefault(w =>
+                (shortUnion.Find(new TerminalNode(w.StartComponentId, w.StartTerminalId)) == shortUnion.Find(live) &&
+                 shortUnion.Find(new TerminalNode(w.EndComponentId, w.EndTerminalId)) == shortUnion.Find(neutral)) ||
+                (shortUnion.Find(new TerminalNode(w.StartComponentId, w.StartTerminalId)) == shortUnion.Find(neutral) &&
+                 shortUnion.Find(new TerminalNode(w.EndComponentId, w.EndTerminalId)) == shortUnion.Find(live)));
+
+            if (directShortWire is not null)
             {
-                var faultComponent = resistors.Where(r => r.R <= 0.5)
-                    .Where(r => shortUnion.Find(r.A) == shortUnion.Find(live))
-                    .Select(r => project.Components.FirstOrDefault(c => c.Id == r.A.ComponentId))
-                    .FirstOrDefault(c => c is not null);
-                if (faultComponent is not null) AddShortCircuitPoint((faultComponent.X, faultComponent.Y));
+                ShortCircuitWireIds.Add(directShortWire.Id);
+                var mid = FindWirePathMidpoint(project,
+                    new TerminalNode(directShortWire.StartComponentId, directShortWire.StartTerminalId),
+                    new TerminalNode(directShortWire.EndComponentId, directShortWire.EndTerminalId));
+                AddShortCircuitPoint(mid);
+            }
+            else if (faultComponent is not null && _shortCircuitPoints.Count == 0)
+            {
+                AddShortCircuitPoint((faultComponent.X, faultComponent.Y));
+            }
+
+            if (ShortCircuitDetails is null)
+            {
+                var c1 = project.Components.FirstOrDefault(c => c.Id == live.ComponentId);
+                var c2 = project.Components.FirstOrDefault(c => c.Id == neutral.ComponentId);
+                ShortCircuitDetails = faultComponent is not null
+                    ? LocalizationService.Get("Short_Circuit_Through_Comp",
+                        c1?.Tag ?? "?", live.TerminalId,
+                        c2?.Tag ?? "?", neutral.TerminalId,
+                        faultComponent.Tag, faultComponent.X, faultComponent.Y)
+                    : LocalizationService.Get("Short_Circuit_Direct_Markers",
+                        c1?.Tag ?? "?", live.TerminalId,
+                        c2?.Tag ?? "?", neutral.TerminalId,
+                        _shortCircuitPoints.Count > 0 ? _shortCircuitPoints[0].X : (c1?.X ?? 0),
+                        _shortCircuitPoints.Count > 0 ? _shortCircuitPoints[0].Y : (c1?.Y ?? 0));
             }
         }
         foreach (var source in activeSources)
@@ -1190,6 +1276,7 @@ public sealed class CircuitSimulator
         for (var k = 0; k < voltageSources.Count; k++) maxSourceCurrent = Math.Max(maxSourceCurrent, Complex.Abs(solution[nodeCount + k]));
         if (maxSourceCurrent > 80)
         {
+            ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Overcurrent");
             HasShortCircuit = true;
             return null;
         }
@@ -1208,6 +1295,41 @@ public sealed class CircuitSimulator
                 union.Union(new TerminalNode(wire.StartComponentId, wire.StartTerminalId), new TerminalNode(wire.EndComponentId, wire.EndTerminalId));
         }
         return union;
+    }
+
+    private static List<Guid> FindWirePathIds(ProjectDocument project, TerminalNode start, TerminalNode end)
+    {
+        var previous = new Dictionary<TerminalNode, (TerminalNode? Prev, Guid? WireId)>();
+        previous[start] = (null, null);
+        var queue = new Queue<TerminalNode>();
+        queue.Enqueue(start);
+
+        while (queue.Count > 0 && !previous.ContainsKey(end))
+        {
+            var current = queue.Dequeue();
+            foreach (var wire in project.Wires)
+            {
+                TerminalNode next;
+                if (wire.StartComponentId == current.ComponentId && wire.StartTerminalId == current.TerminalId)
+                    next = new TerminalNode(wire.EndComponentId, wire.EndTerminalId);
+                else if (wire.EndComponentId == current.ComponentId && wire.EndTerminalId == current.TerminalId)
+                    next = new TerminalNode(wire.StartComponentId, wire.StartTerminalId);
+                else continue;
+
+                if (previous.ContainsKey(next)) continue;
+                previous[next] = (current, wire.Id);
+                queue.Enqueue(next);
+            }
+        }
+
+        var result = new List<Guid>();
+        if (!previous.ContainsKey(end)) return result;
+        for (var node = (TerminalNode?)end; node is not null; node = previous[node.Value].Prev)
+        {
+            if (previous[node.Value].WireId is Guid wid)
+                result.Add(wid);
+        }
+        return result;
     }
 
     private static (double X, double Y)? FindWirePathMidpoint(ProjectDocument project, TerminalNode start, TerminalNode end)
@@ -1291,7 +1413,7 @@ public sealed class CircuitSimulator
         ComponentKind.ThermalRelayAuxNC => IsAuxContactClosed(project, new ComponentModel { Id = c.Id, Kind = ComponentKind.AuxContactNC, Tag = c.Tag }) ? ClosedContactResistance : OpenResistance,
         ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P => IsContactorClosed(c.Id, project) ? ClosedContactResistance : OpenResistance,
         ComponentKind.OverloadNC => _overloadTripped.GetValueOrDefault(c.Id) ? OpenResistance : ClosedContactResistance,
-        ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay => _protectiveClosed.GetValueOrDefault(c.Id) ? ClosedContactResistance : OpenResistance,
+        ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay => _protectiveClosed.GetValueOrDefault(c.Id) ? ClosedContactResistance : OpenResistance,
         ComponentKind.Motor => 35,
         ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P => 900,
         _ => OpenResistance
@@ -1357,7 +1479,7 @@ public sealed class CircuitSimulator
         }
 
         var matchingProtective = project.Components
-            .Where(c => c.Kind is ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN && TagMatches(c, contact.Tag))
+            .Where(c => c.Kind is ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN && TagMatches(c, contact.Tag))
             .ToList();
         if (matchingProtective.Count > 0)
         {
@@ -1377,7 +1499,7 @@ public sealed class CircuitSimulator
 
     private static bool IsButton(ComponentKind k) => k is ComponentKind.PushButtonNO or ComponentKind.PushButtonNC or ComponentKind.PushButtonNO_NC or ComponentKind.PushButtonCon;
     private static bool IsContactSwitch(ComponentKind k) => k is ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC or ComponentKind.ToggleSwitchNO_NC or ComponentKind.ToggleSwitchCon or ComponentKind.CrossoverSwitch;
-    private static bool IsProtective(ComponentKind k) => k is ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay;
+    private static bool IsProtective(ComponentKind k) => k is ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay;
     private static bool IsSource(ComponentKind k) => k is ComponentKind.AcSupply or ComponentKind.Supply24V;
 
     private sealed record PassiveMarkerSource(ComponentModel LiveComponent, string LiveTerminalId,
@@ -1394,7 +1516,16 @@ public sealed class CircuitSimulator
             if (union.Find(live) != union.Find(ground)) continue;
             faulted.Add(i);
             HasShortCircuit = true;
-            AddShortCircuitPoint(FindWirePathMidpoint(project, live, ground));
+            var mid = FindWirePathMidpoint(project, live, ground);
+            AddShortCircuitPoint(mid);
+            foreach (var wid in FindWirePathIds(project, live, ground))
+                ShortCircuitWireIds.Add(wid);
+            ShortCircuitComponentIds.Add(sources[i].LiveComponent.Id);
+            ShortCircuitComponentIds.Add(sources[i].ReturnComponent.Id);
+            ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Direct_Markers",
+                sources[i].LiveComponent.Tag, sources[i].LiveTerminalId,
+                sources[i].ReturnComponent.Tag, sources[i].ReturnTerminalId,
+                mid?.X ?? sources[i].LiveComponent.X, mid?.Y ?? sources[i].LiveComponent.Y);
         }
 
         foreach (var group in sources.Select((source, index) => (source, index))
@@ -1412,7 +1543,16 @@ public sealed class CircuitSimulator
                     HasShortCircuit = true;
                     var a = new TerminalNode(collided[i].source.LiveComponent.Id, collided[i].source.LiveTerminalId);
                     var b = new TerminalNode(collided[j].source.LiveComponent.Id, collided[j].source.LiveTerminalId);
-                    AddShortCircuitPoint(FindWirePathMidpoint(project, a, b));
+                    var midPP = FindWirePathMidpoint(project, a, b);
+                    AddShortCircuitPoint(midPP);
+                    foreach (var wid in FindWirePathIds(project, a, b))
+                        ShortCircuitWireIds.Add(wid);
+                    ShortCircuitComponentIds.Add(collided[i].source.LiveComponent.Id);
+                    ShortCircuitComponentIds.Add(collided[j].source.LiveComponent.Id);
+                    ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Direct_Markers",
+                        collided[i].source.LiveComponent.Tag, collided[i].source.LiveTerminalId,
+                        collided[j].source.LiveComponent.Tag, collided[j].source.LiveTerminalId,
+                        midPP?.X ?? collided[i].source.LiveComponent.X, midPP?.Y ?? collided[i].source.LiveComponent.Y);
                 }
             }
         }
@@ -1557,7 +1697,7 @@ private void UpdateStatuses(ProjectDocument project)
                 ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P => LocalizationService.Get(IsContactorClosed(c.Id, project) ? "Sim_Contactor_On" : "Sim_Contactor_Wait"),
                 ComponentKind.CircuitBreaker => LocalizationService.Get(_protectiveClosed.GetValueOrDefault(c.Id) ? "Sim_Breaker_On" : "Sim_Breaker_Off"),
                 ComponentKind.DifferentialBreaker => LocalizationService.Get(_protectiveClosed.GetValueOrDefault(c.Id) ? "Sim_Breaker_On" : "Sim_Rcd_Off"),
-                ComponentKind.Breaker1P => LocalizationService.Get(_protectiveClosed.GetValueOrDefault(c.Id) ? "Sim_Breaker1P_On" : "Sim_Breaker1P_Off"),
+                ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar=> LocalizationService.Get(_protectiveClosed.GetValueOrDefault(c.Id) ? "Sim_Breaker1P_On" : "Sim_Breaker1P_Off"),
                 ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN => LocalizationService.Get(_protectiveClosed.GetValueOrDefault(c.Id) ? "Sim_MultiPole_On" : "Sim_MultiPole_Off"),
                 ComponentKind.AcSupply or ComponentKind.Supply24V => LocalizationService.Get(_sourceEnabled.GetValueOrDefault(c.Id) ? "Sim_Source_On" : "Sim_Source_Off"),
                 ComponentKind.Coil or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or 

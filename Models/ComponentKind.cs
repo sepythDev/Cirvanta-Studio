@@ -2,6 +2,7 @@ namespace CircuitForge.Models;
 
 public enum ComponentKind
 {
+    BreakerUnifilar,
     Bell,
     Siren,
     Fuse,
@@ -71,5 +72,9 @@ public enum ComponentKind
     OverloadNO,
     ThermalRelayAuxNC,
     ThermalRelayAuxNO_NC,
-    WireJunction
+    WireJunction,
+    TextLabel,
+    DrawRectangle,
+    DrawEllipse,
+    DrawLine
 }

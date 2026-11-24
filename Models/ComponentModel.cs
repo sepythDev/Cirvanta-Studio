@@ -1,6 +1,9 @@
 namespace CircuitForge.Models;
 public sealed class ComponentModel
 {
+    public double CustomWidth { get; set; } = 80;
+    public double CustomHeight { get; set; } = 50;
+    public double FontSize { get; set; } = 13;
     public double DelayOnSeconds { get; set; } = 3.0;
     public bool EnableTon { get; set; } = true;
     public double DelayOffSeconds { get; set; } = 3.0;
