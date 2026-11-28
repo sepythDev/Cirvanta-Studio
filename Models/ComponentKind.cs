@@ -76,5 +76,8 @@ public enum ComponentKind
     TextLabel,
     DrawRectangle,
     DrawEllipse,
-    DrawLine
+    DrawLine,
+
+    // Added after the original values so older projects keep their numeric kinds.
+    AcMotorStarDelta = 72
 }

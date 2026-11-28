@@ -226,6 +226,18 @@ public static class ComponentTerminals
                 new TerminalDefinition("N", 20, -30, "V")
             };
         }
+        if (component.Kind == ComponentKind.AcMotorStarDelta)
+        {
+            return new[]
+            {
+                new TerminalDefinition("U1", -20, -30, "U1"),
+                new TerminalDefinition("V1", 0, -30, "V1"),
+                new TerminalDefinition("W1", 20, -30, "W1"),
+                new TerminalDefinition("U2", -20, 30, "U2"),
+                new TerminalDefinition("V2", 0, 30, "V2"),
+                new TerminalDefinition("W2", 20, 30, "W2")
+            };
+        }
         if (component.Kind == ComponentKind.AcMotor)
         {
             return new[]

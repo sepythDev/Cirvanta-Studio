@@ -16,5 +16,7 @@ public sealed class ComponentModel
     public int Phases { get; set; } = 1;
     public int Voltage { get; set; } = 230;
     public int Rotation { get; set; }
+    public double? LineAngle { get; set; }
+    public List<WireWaypoint>? LinePoints { get; set; }
     public string GlowColorHex { get; set; } = "#FDE047";
 }

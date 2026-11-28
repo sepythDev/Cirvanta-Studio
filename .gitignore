@@ -8,3 +8,12 @@ echo obj-check/ >> .gitignore
 git add .
 git commit -m "Update MainWindow and ignore obj-check"
 git push origin main --force
+git rm --cached opencode.exe
+echo opencode.exe >> .gitignore
+git add .gitignore
+git commit --amend --no-edit
+git push
+echo opencode.exe >> .gitignore
+git add .gitignore
+git commit -m "Ignore opencode.exe"
+git pushopencode.exe 

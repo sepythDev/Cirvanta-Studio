@@ -14,6 +14,22 @@ public sealed class CircuitSimulator
 {
     private const double OpenResistance = 1e12;
     private const double ClosedContactResistance = 0.01;
+
+    // Six-terminal Y/Δ motor: U1-U2, V1-V2, W1-W2 are the windings. When the
+    // lower terminals are unused, the component closes its own delta triangle.
+    private static readonly (string A, string B)[] MotorWindingPairs =
+    {
+        ("U1", "U2"), ("V1", "V2"), ("W1", "W2")
+    };
+    // Line on U1/V1/W1: close the lower ends. Line on U2/V2/W2: close the upper ends.
+    private static readonly (string A, string B)[] MotorDeltaClosingPairs =
+    {
+        ("U2", "V1"), ("V2", "W1"), ("W2", "U1")
+    };
+    private static readonly (string A, string B)[] MotorUpperDeltaClosingPairs =
+    {
+        ("U1", "V2"), ("V1", "W2"), ("W1", "U2")
+    };
     private readonly Dictionary<Guid, bool> _pressedButtons = new();
     private readonly Dictionary<Guid, bool> _switchClosed = new();
     private readonly Dictionary<Guid, bool> _protectiveClosed = new();
@@ -42,13 +58,22 @@ public sealed class CircuitSimulator
         public double ElapsedSeconds;
     }
     private readonly Dictionary<Guid, TimerRuntimeState> _timerStates = new();
+    public enum MotorConnectionMode
+    {
+        None,
+        Star,
+        Delta
+    }
+
     private readonly Dictionary<Guid, bool> _motorClockwise = new();
+    private readonly Dictionary<Guid, MotorConnectionMode> _motorConnections = new();
     private readonly Dictionary<Guid, HashSet<int>> _conductingContactorPoles = new();
     private readonly Dictionary<Guid, bool> _componentEnergized = new();
     private readonly Dictionary<Guid, string> _states = new();
     private readonly Dictionary<Guid, bool> _auxClosed = new();
     private readonly Dictionary<Guid, bool> _conSwitchedToNo = new();
     private readonly Dictionary<string, double> _terminalVoltages = new();
+    private readonly Dictionary<string, Complex> _terminalComplexVoltages = new();
     private readonly HashSet<Guid> _energizedWires = new();
     private readonly HashSet<Guid> _currentWires = new();
     private readonly Dictionary<Guid, bool> _currentWireDirections = new();
@@ -64,6 +89,9 @@ public sealed class CircuitSimulator
     public HashSet<Guid> ShortCircuitWireIds { get; } = new();
     public HashSet<Guid> ShortCircuitComponentIds { get; } = new();
     public string Message { get; private set; } = LocalizationService.Get("Sim_Stopped");
+
+    public MotorConnectionMode GetMotorConnectionMode(Guid id) =>
+        _motorConnections.GetValueOrDefault(id, MotorConnectionMode.None);
 
     private static bool IsTimer(ComponentKind kind) =>
         kind is ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay;
@@ -105,10 +133,12 @@ public sealed class CircuitSimulator
         _auxClosed.Clear();
         _conSwitchedToNo.Clear();
         _motorClockwise.Clear();
+        _motorConnections.Clear();
         _conductingContactorPoles.Clear();
         _componentEnergized.Clear();
         _states.Clear();
         _terminalVoltages.Clear();
+        _terminalComplexVoltages.Clear();
         _energizedWires.Clear();
         _currentWires.Clear();
         _currentWireDirections.Clear();
@@ -151,8 +181,11 @@ public sealed class CircuitSimulator
         _currentFlowSequenceIndex = 0;
         _conductingPairs.Clear();
         _terminalVoltages.Clear();
+        _terminalComplexVoltages.Clear();
         HasShortCircuit = false;
         _shortCircuitPoints.Clear();
+        _motorClockwise.Clear();
+        _motorConnections.Clear();
         foreach (var id in _componentEnergized.Keys.ToArray()) _componentEnergized[id] = false;
         foreach (var id in _coilEnergized.Keys.ToArray()) _coilEnergized[id] = false;
         foreach (var id in _states.Keys.ToArray()) _states[id] = LocalizationService.Get("Sim_State_Stopped");
@@ -192,7 +225,6 @@ public sealed class CircuitSimulator
         ComponentKind.PushButtonCon => _pressedButtons.GetValueOrDefault(id),
         ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC => _switchClosed.GetValueOrDefault(id),
         ComponentKind.ToggleSwitchNO_NC or ComponentKind.ToggleSwitchCon or ComponentKind.CrossoverSwitch => _switchClosed.GetValueOrDefault(id),
-        ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC or ComponentKind.OverloadNO or ComponentKind.ThermalRelayAuxNC or ComponentKind.ThermalRelayAuxNO_NC => _auxClosed.GetValueOrDefault(id),
         ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC
             or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC
             or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC
@@ -204,6 +236,15 @@ public sealed class CircuitSimulator
         _ => false
     };
     public double GetTerminalVoltage(Guid componentId, string terminalId) => _terminalVoltages.GetValueOrDefault(VoltageKey(componentId, terminalId));
+
+    // Линейное (межфазное) напряжение: модуль разности комплексных векторов,
+    // а не разность модулей относительно опорного узла.
+    public double GetVoltageBetween(Guid compA, string termA, Guid compB, string termB)
+    {
+        var va = _terminalComplexVoltages.GetValueOrDefault(VoltageKey(compA, termA));
+        var vb = _terminalComplexVoltages.GetValueOrDefault(VoltageKey(compB, termB));
+        return Complex.Abs(va - vb);
+    }
 
     public void SetButton(Guid id, bool pressed, ProjectDocument project)
     {
@@ -452,7 +493,7 @@ public sealed class CircuitSimulator
         var activeLoads = project.Components.Count(c =>
             (c.Kind is ComponentKind.Coil or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay
                 or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren
-                or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P) &&
+                or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.AcMotorStarDelta) &&
             IsEnergized(c.Id));
 
         Message = activeLoads > 0
@@ -470,12 +511,14 @@ public sealed class CircuitSimulator
         _currentWires.Clear();
         _conductingContactorPoles.Clear();
         _terminalVoltages.Clear();
+        _terminalComplexVoltages.Clear();
 
         if (!project.Components.Any(c => IsSource(c.Kind) && _sourceEnabled.GetValueOrDefault(c.Id)) && GetPassiveMarkerSupplies(project).Count == 0)
         {
             foreach (var id in _componentEnergized.Keys.ToArray()) _componentEnergized[id] = false;
             foreach (var id in _coilEnergized.Keys.ToArray()) _coilEnergized[id] = false;
             _motorClockwise.Clear();
+            _motorConnections.Clear();
             _conductingContactorPoles.Clear();
             UpdateStatuses(project);
             Message = LocalizationService.Get("Sim_No_Active_Source");
@@ -613,13 +656,34 @@ public sealed class CircuitSimulator
             return;
         }
 
-        foreach (var pair in result.TerminalVoltages) _terminalVoltages[VoltageKey(pair.Key.ComponentId, pair.Key.TerminalId)] = Complex.Abs(pair.Value);
+        foreach (var pair in result.TerminalVoltages)
+        {
+            var key = VoltageKey(pair.Key.ComponentId, pair.Key.TerminalId);
+            _terminalVoltages[key] = Complex.Abs(pair.Value);
+            _terminalComplexVoltages[key] = pair.Value;
+        }
         foreach (var motor in project.Components.Where(c => c.Kind == ComponentKind.AcMotor))
         {
             var a = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(motor.Id, "L1"));
             var b = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(motor.Id, "L2"));
             if (IsLoadPowered(motor, result, project))
                 _motorClockwise[motor.Id] = (b * Complex.Conjugate(a)).Imaginary < 0;
+        }
+        foreach (var motor in project.Components.Where(c => c.Kind == ComponentKind.AcMotorStarDelta))
+        {
+            if (IsLoadPowered(motor, result, project))
+            {
+                var vu = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(motor.Id, "U1")) -
+                         result.TerminalVoltages.GetValueOrDefault(new TerminalNode(motor.Id, "U2"));
+                var vv = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(motor.Id, "V1")) -
+                         result.TerminalVoltages.GetValueOrDefault(new TerminalNode(motor.Id, "V2"));
+                _motorClockwise[motor.Id] = (vv * Complex.Conjugate(vu)).Imaginary < 0;
+                _motorConnections[motor.Id] = DetectMotorConnection(project, motor);
+            }
+            else
+            {
+                _motorConnections[motor.Id] = MotorConnectionMode.None;
+            }
         }
         _conductingContactorPoles.Clear();
         foreach (var contactor in project.Components.Where(c => c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P))
@@ -656,7 +720,7 @@ public sealed class CircuitSimulator
             {
                 ComponentKind.Coil => _coilEnergized.GetValueOrDefault(c.Id),
                 ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay => _timerStates.TryGetValue(c.Id, out var ts) && (ts.CoilPowered || ts.OutputActive),
-                ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P => IsLoadPowered(c, result, project),
+                ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.AcMotorStarDelta => IsLoadPowered(c, result, project),
                 ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P => IsContactorClosed(c.Id, project),
 
                 ComponentKind.PushButtonNO => _pressedButtons.GetValueOrDefault(c.Id) && HasLiveTerminalVoltage(c),
@@ -691,7 +755,7 @@ public sealed class CircuitSimulator
             Message = LocalizationService.Get("Sim_Short_Circuit_Warning");
             return;
         }
-        var activeLoads = project.Components.Count(c => (c.Kind is ComponentKind.Coil or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P) && IsEnergized(c.Id));
+        var activeLoads = project.Components.Count(c => (c.Kind is ComponentKind.Coil or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.AcMotorStarDelta) && IsEnergized(c.Id));
         Message = activeLoads > 0 ? LocalizationService.Get("Sim_Active_Loads", activeLoads) : LocalizationService.Get("Sim_Source_On_No_Loads");
     }
 
@@ -734,6 +798,19 @@ public sealed class CircuitSimulator
                 AddEdge(new TerminalNode(motor.Id, b), new TerminalNode(motor.Id, a), null, false, motor.Id);
             }
         }
+        foreach (var motor in project.Components.Where(c => c.Kind == ComponentKind.AcMotorStarDelta && IsEnergized(c.Id)))
+        {
+            foreach (var (a, b) in MotorWindingPairs)
+            {
+                AddEdge(new TerminalNode(motor.Id, a), new TerminalNode(motor.Id, b), null, true, motor.Id);
+                AddEdge(new TerminalNode(motor.Id, b), new TerminalNode(motor.Id, a), null, false, motor.Id);
+            }
+            foreach (var (a, b) in MotorAutoDeltaPairs(project, motor))
+            {
+                AddEdge(new TerminalNode(motor.Id, a), new TerminalNode(motor.Id, b), null, true, motor.Id);
+                AddEdge(new TerminalNode(motor.Id, b), new TerminalNode(motor.Id, a), null, false, motor.Id);
+            }
+        }
 
         foreach (var motor in project.Components.Where(c => c.Kind == ComponentKind.AcMotor1P && IsEnergized(c.Id)))
         {
@@ -746,29 +823,57 @@ public sealed class CircuitSimulator
             .Select(c => c.Id)
             .ToHashSet();
 
+        static (TerminalNode A, TerminalNode B) CanonicalPair(TerminalNode a, TerminalNode b) =>
+            a.GetHashCode() <= b.GetHashCode() ? (a, b) : (b, a);
+
+        // На пути между двумя фазами шестиклеммного двигателя в режиме «Звезда»
+        // лежат две обмотки (P1 -> U1 -> U2 -> V2 -> V1 -> P2), поэтому через
+        // целевую нагрузку можно пройти дважды, но по разным обмоткам.
+        const int maxLoadWindings = 2;
+
         List<(Guid WireId, bool Forward)>? FindRoute(TerminalNode start, TerminalNode finish, Guid requiredLoad)
         {
-            var origin = (Node: start, SawLoad: false);
-            var queue = new PriorityQueue<(TerminalNode Node, bool SawLoad, TerminalNode? PrevNode), int>();
-            queue.Enqueue((start, false, null), 0);
-            var bestCost = new Dictionary<(TerminalNode Node, bool SawLoad), int> { [origin] = 0 };
-            var previous = new Dictionary<(TerminalNode Node, bool SawLoad), ((TerminalNode Node, bool SawLoad) Prev, Guid? WireId, bool Forward)>();
-            (TerminalNode Node, bool SawLoad)? target = null;
+            // Внутренние рёбра целевой нагрузки (обмотки двигателя) идентифицируем
+            // по паре клемм, чтобы нельзя было пройти одну и ту же обмотку дважды.
+            var loadWindingBits = new Dictionary<(TerminalNode A, TerminalNode B), int>();
+            foreach (var (node, edges) in graph)
+                foreach (var edge in edges)
+                {
+                    if (edge.ComponentId != requiredLoad) continue;
+                    var pair = CanonicalPair(node, edge.Next);
+                    if (!loadWindingBits.ContainsKey(pair)) loadWindingBits[pair] = loadWindingBits.Count;
+                }
+
+            var origin = (Node: start, WindingMask: 0);
+            var queue = new PriorityQueue<(TerminalNode Node, int WindingMask, TerminalNode? PrevNode), int>();
+            queue.Enqueue((start, 0, null), 0);
+            var bestCost = new Dictionary<(TerminalNode Node, int WindingMask), int> { [origin] = 0 };
+            var previous = new Dictionary<(TerminalNode Node, int WindingMask), ((TerminalNode Node, int WindingMask) Prev, Guid? WireId, bool Forward)>();
+            (TerminalNode Node, int WindingMask)? target = null;
 
             while (queue.TryDequeue(out var state, out var cost))
             {
-                var key = (state.Node, state.SawLoad);
+                var key = (state.Node, state.WindingMask);
                 if (bestCost.TryGetValue(key, out var recorded) && cost > recorded) continue;
-                if (state.Node == finish && state.SawLoad) { target = key; break; }
+                if (state.Node == finish && state.WindingMask != 0) { target = key; break; }
                 if (!graph.TryGetValue(state.Node, out var edges)) continue;
 
                 foreach (var edge in edges)
                 {
-                    // Запрещаем разворот на 180° назад и повторное прохождение целевой нагрузки
+                    // Запрещаем разворот на 180° назад
                     if (state.PrevNode is { } prevNode && edge.Next == prevNode) continue;
-                    if (edge.ComponentId == requiredLoad && state.SawLoad) continue;
 
-                    var nextKey = (Node: edge.Next, SawLoad: state.SawLoad || edge.ComponentId == requiredLoad);
+                    var windingBit = edge.ComponentId == requiredLoad &&
+                                     loadWindingBits.TryGetValue(CanonicalPair(state.Node, edge.Next), out var bit)
+                        ? 1 << bit
+                        : 0;
+                    if (windingBit != 0)
+                    {
+                        if ((state.WindingMask & windingBit) != 0) continue;
+                        if (BitOperations.PopCount((uint)(state.WindingMask | windingBit)) > maxLoadWindings) continue;
+                    }
+
+                    var nextKey = (Node: edge.Next, WindingMask: state.WindingMask | windingBit);
                     // Не срезаем путь через другие параллельные нагрузки (но последовательные всё равно пройдут)
                     var stepCost = edge.ComponentId is Guid cid && cid != requiredLoad && loadComponentIds.Contains(cid)
                         ? 1000
@@ -778,7 +883,7 @@ public sealed class CircuitSimulator
 
                     bestCost[nextKey] = nextCost;
                     previous[nextKey] = (key, edge.WireId, edge.Forward);
-                    queue.Enqueue((edge.Next, nextKey.SawLoad, state.Node), nextCost);
+                    queue.Enqueue((edge.Next, nextKey.WindingMask, state.Node), nextCost);
                 }
             }
 
@@ -874,8 +979,15 @@ public sealed class CircuitSimulator
             threePhaseSources.Add((new TerminalNode(source.Id, "L1"), new TerminalNode(source.Id, "L2"), new TerminalNode(source.Id, "L3")));
         }
 
-        var activeThreePhaseLoads = activeLoads.Where(c => c.Kind == ComponentKind.AcMotor).ToList();
-        var activeSinglePhaseLoads = activeLoads.Where(c => c.Kind != ComponentKind.AcMotor).ToList();
+        // Three separate phase markers are a three-phase supply even when a neutral
+        // marker is present: line-to-line paths still feed three-phase loads.
+        if (phases.Count >= 3)
+        {
+            threePhaseSources.Add((new TerminalNode(phases[0].Id, "L"), new TerminalNode(phases[1].Id, "L"), new TerminalNode(phases[2].Id, "L")));
+        }
+
+        var activeThreePhaseLoads = activeLoads.Where(c => c.Kind is ComponentKind.AcMotor or ComponentKind.AcMotorStarDelta).ToList();
+        var activeSinglePhaseLoads = activeLoads.Where(c => c.Kind is not (ComponentKind.AcMotor or ComponentKind.AcMotorStarDelta)).ToList();
 
         // Find routes for single-phase / DC loads
         var singlePhaseRoutes = new List<List<(Guid WireId, bool Forward)>>();
@@ -997,7 +1109,7 @@ public sealed class CircuitSimulator
 
     private static bool IsLoad(ComponentKind kind) => kind is ComponentKind.Coil or ComponentKind.Lamp or
         ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or
-        ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay;
+        ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.AcMotorStarDelta or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay;
 
     private SolveResult? SolveNodal(ProjectDocument project)
     {
@@ -1086,6 +1198,18 @@ public sealed class CircuitSimulator
             {
                 foreach (var pair in new[] { ("L1", "L2"), ("L2", "L3"), ("L3", "L1") })
                     resistors.Add((new TerminalNode(c.Id, pair.Item1), new TerminalNode(c.Id, pair.Item2), r));
+                continue;
+            }
+            if (c.Kind == ComponentKind.AcMotorStarDelta)
+            {
+                foreach (var (a, b) in MotorWindingPairs)
+                    resistors.Add((new TerminalNode(c.Id, a), new TerminalNode(c.Id, b), r));
+
+                // If power is applied to only one side of the six-terminal motor,
+                // close the opposite side into a delta internally. If both sides
+                // have wires, the user built star/delta externally.
+                foreach (var (a, b) in MotorAutoDeltaPairs(project, c))
+                    resistors.Add((new TerminalNode(c.Id, a), new TerminalNode(c.Id, b), ClosedContactResistance));
                 continue;
             }
             if (c.Kind == ComponentKind.AcMotor1P)
@@ -1371,10 +1495,38 @@ public sealed class CircuitSimulator
     private bool IsLoadPowered(ComponentModel c, SolveResult result, ProjectDocument project)
     {
         if (c.Kind is not (ComponentKind.Coil or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or 
-        ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay)) return false;
+        ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.AcMotorStarDelta or ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay)) return false;
         if (c.Kind == ComponentKind.DcMotor &&
             !project.Components.Any(x => x.Kind == ComponentKind.Supply24V && _sourceEnabled.GetValueOrDefault(x.Id)) &&
             !GetPassiveMarkerSupplies(project).Any(x => Math.Abs(Complex.Abs(x.Voltage) - 24) < 0.1)) return false;
+        if (c.Kind == ComponentKind.AcMotorStarDelta)
+        {
+            var explicitAcSource = project.Components.Any(x => x.Kind == ComponentKind.AcSupply && _sourceEnabled.GetValueOrDefault(x.Id));
+            var passiveAcSources = GetPassiveMarkerSupplies(project).Where(x => Complex.Abs(x.Voltage) > 100).ToList();
+            if (!explicitAcSource && passiveAcSources.Count == 0) return false;
+            var hasThreePhaseSupply =
+                project.Components.Any(x => x.Kind == ComponentKind.AcSupply && x.Phases == 3 && _sourceEnabled.GetValueOrDefault(x.Id)) ||
+                project.Components.Any(x => x.Kind is ComponentKind.PowerThreePhase or ComponentKind.PowerThreePhaseEarth or ComponentKind.PowerThreePhaseNeutral or ComponentKind.PowerThreePhaseNeutralEarth) ||
+                project.Components.Count(x => x.Kind == ComponentKind.PowerPhase) >= 3;
+            if (!hasThreePhaseSupply) return false;
+
+            var vu = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(c.Id, "U1")) -
+                     result.TerminalVoltages.GetValueOrDefault(new TerminalNode(c.Id, "U2"));
+            var vv = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(c.Id, "V1")) -
+                     result.TerminalVoltages.GetValueOrDefault(new TerminalNode(c.Id, "V2"));
+            var vw = result.TerminalVoltages.GetValueOrDefault(new TerminalNode(c.Id, "W1")) -
+                     result.TerminalVoltages.GetValueOrDefault(new TerminalNode(c.Id, "W2"));
+            if (Complex.Abs(vu) < 5 || Complex.Abs(vv) < 5 || Complex.Abs(vw) < 5) return false;
+
+            // При обрыве одной фазы обмотки V и W оказываются включены последовательно
+            // между двумя оставшимися фазами, поэтому все три вектора напряжений лежат
+            // на одной прямой и мнимые части перекрёстных произведений равны нулю.
+            // Трёхфазное питание даёт сдвиг 120°, то есть заметную мнимую часть.
+            const double minPhaseProduct = 10;
+            return Math.Abs((vv * Complex.Conjugate(vu)).Imaginary) >= minPhaseProduct &&
+                   Math.Abs((vw * Complex.Conjugate(vv)).Imaginary) >= minPhaseProduct &&
+                   Math.Abs((vu * Complex.Conjugate(vw)).Imaginary) >= minPhaseProduct;
+        }
         if (c.Kind is ComponentKind.AcMotor or ComponentKind.AcMotor1P)
         {
             var explicitAcSource = project.Components.Any(x => x.Kind == ComponentKind.AcSupply && _sourceEnabled.GetValueOrDefault(x.Id));
@@ -1404,7 +1556,6 @@ public sealed class CircuitSimulator
         ComponentKind.PushButtonNO => _pressedButtons.GetValueOrDefault(c.Id) ? ClosedContactResistance : OpenResistance,
         ComponentKind.PushButtonNC => _pressedButtons.GetValueOrDefault(c.Id) ? OpenResistance : ClosedContactResistance,
         ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC => _switchClosed.GetValueOrDefault(c.Id) ? ClosedContactResistance : OpenResistance,
-        ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC or ComponentKind.ConContact or ComponentKind.OverloadNO => IsAuxContactClosed(project, c) ? ClosedContactResistance : OpenResistance,
         ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC
             or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC
             or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC
@@ -1415,7 +1566,7 @@ public sealed class CircuitSimulator
         ComponentKind.OverloadNC => _overloadTripped.GetValueOrDefault(c.Id) ? OpenResistance : ClosedContactResistance,
         ComponentKind.CircuitBreaker or ComponentKind.DifferentialBreaker or ComponentKind.Breaker1P or ComponentKind.BreakerUnifilar or ComponentKind.Breaker1PN or ComponentKind.Breaker2P or ComponentKind.Breaker3P or ComponentKind.Breaker3PN or ComponentKind.Rcd1PN or ComponentKind.Rcd3PN or ComponentKind.ThermalRelay => _protectiveClosed.GetValueOrDefault(c.Id) ? ClosedContactResistance : OpenResistance,
         ComponentKind.Motor => 35,
-        ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P => 900,
+        ComponentKind.DcMotor or ComponentKind.AcMotor or ComponentKind.AcMotor1P or ComponentKind.AcMotorStarDelta => 900,
         _ => OpenResistance
     };
 
@@ -1578,17 +1729,107 @@ public sealed class CircuitSimulator
         _shortCircuitPoints.Add(location);
     }
 
+    private static bool IsMotorWindingPair(string a, string b) =>
+        MotorWindingPairs.Any(p => (p.A == a && p.B == b) || (p.A == b && p.B == a));
+
+    private static bool MotorTerminalsHaveWires(ProjectDocument project, ComponentModel motor, params string[] terminals) =>
+        project.Wires.Any(w => terminals.Any(t =>
+            (w.StartComponentId == motor.Id && w.StartTerminalId == t) ||
+            (w.EndComponentId == motor.Id && w.EndTerminalId == t)));
+
+    // A six-terminal motor is a symmetric component: power can be applied to either
+    // side. When only one side is wired, the other side is internally closed into
+    // a delta. When both sides have wires, the user built star/delta explicitly.
+    private static IEnumerable<(string A, string B)> MotorAutoDeltaPairs(ProjectDocument project, ComponentModel motor)
+    {
+        var upperWired = MotorTerminalsHaveWires(project, motor, "U1", "V1", "W1");
+        var lowerWired = MotorTerminalsHaveWires(project, motor, "U2", "V2", "W2");
+        if (upperWired && !lowerWired) return MotorDeltaClosingPairs;
+        if (lowerWired && !upperWired) return MotorUpperDeltaClosingPairs;
+        return Array.Empty<(string, string)>();
+    }
+
+    private MotorConnectionMode DetectMotorConnection(ProjectDocument project, ComponentModel motor)
+    {
+        var union = BuildWireUnion(project);
+        foreach (var pair in _conductingPairs)
+        {
+            // Only the motor's own windings must be ignored: they are loads, not
+            // external jumpers. Internal delta links and closed contactor poles
+            // are real conductive paths and must be part of the node union.
+            if (pair.A.ComponentId == motor.Id && pair.B.ComponentId == motor.Id &&
+                IsMotorWindingPair(pair.A.TerminalId, pair.B.TerminalId))
+                continue;
+            union.Union(pair.A, pair.B);
+        }
+
+        var u1 = union.Find(new TerminalNode(motor.Id, "U1"));
+        var v1 = union.Find(new TerminalNode(motor.Id, "V1"));
+        var w1 = union.Find(new TerminalNode(motor.Id, "W1"));
+        var u2 = union.Find(new TerminalNode(motor.Id, "U2"));
+        var v2 = union.Find(new TerminalNode(motor.Id, "V2"));
+        var w2 = union.Find(new TerminalNode(motor.Id, "W2"));
+
+        // Звезда (Y): замкнуты U2-V2-W2 (или U1-V1-W1), а противоположные 3 вывода на 3 разных узлах
+        var starBottomShorted = u2 == v2 && v2 == w2 && u1 != v1 && v1 != w1 && u1 != w1 && u1 != u2 && v1 != u2 && w1 != u2;
+        var starTopShorted = u1 == v1 && v1 == w1 && u2 != v2 && v2 != w2 && u2 != w2 && u2 != u1 && v2 != u1 && w2 != u1;
+        if (starBottomShorted || starTopShorted)
+            return MotorConnectionMode.Star;
+
+        // Треугольник (Δ): ни одна обмотка не закорочена, все 6 выводов образуют ровно 3 узла-вершины треугольника
+        if (u1 != u2 && v1 != v2 && w1 != w2)
+        {
+            var distinctRoots = new HashSet<TerminalNode> { u1, v1, w1, u2, v2, w2 };
+            if (distinctRoots.Count == 3)
+            {
+                var pairU = u1.GetHashCode() <= u2.GetHashCode() ? (u1, u2) : (u2, u1);
+                var pairV = v1.GetHashCode() <= v2.GetHashCode() ? (v1, v2) : (v2, v1);
+                var pairW = w1.GetHashCode() <= w2.GetHashCode() ? (w1, w2) : (w2, w1);
+                if (pairU != pairV && pairV != pairW && pairU != pairW)
+                    return MotorConnectionMode.Delta;
+            }
+        }
+
+        return MotorConnectionMode.None;
+    }
+
+    private static double ThreePhaseAngle(int index) => (index % 3) switch
+    {
+        0 => 0,
+        1 => -2 * Math.PI / 3,
+        _ => 2 * Math.PI / 3
+    };
+
     private static List<PassiveMarkerSource> GetPassiveMarkerSupplies(ProjectDocument project)
     {
         var supplies = new List<PassiveMarkerSource>();
+        // У трёхфазной сети без нейтрали источники задаются относительно виртуальной
+        // нейтрали: иначе опорный узел совпадает с одной из фаз и она показывала бы 0 В.
+        var virtualNeutral = new ComponentModel { Id = Guid.Empty, Tag = "VN" };
         foreach (var singlePhase in project.Components.Where(c => c.Kind is ComponentKind.PowerPhaseNeutral or ComponentKind.PowerPhaseNeutralEarth))
             supplies.Add(new PassiveMarkerSource(singlePhase, "L", singlePhase, "N", new Complex(230, 0)));
         var phases = project.Components.Where(c => c.Kind == ComponentKind.PowerPhase).ToList();
         var neutrals = project.Components.Where(c => c.Kind == ComponentKind.PowerNeutral).ToList();
-        foreach (var phase in phases)
+        var separatePhasesAreThreePhase = phases.Count >= 3;
+        for (var i = 0; i < phases.Count; i++)
         {
-            var neutral = neutrals.OrderBy(n => DistanceSquared(phase, n)).FirstOrDefault();
-            if (neutral is not null) supplies.Add(new PassiveMarkerSource(phase, "L", neutral, "N", new Complex(230, 0)));
+            var neutral = neutrals.OrderBy(n => DistanceSquared(phases[i], n)).FirstOrDefault();
+            if (neutral is null) continue;
+            // Три отдельных маркера фазы образуют трёхфазную сеть даже при наличии
+            // нейтрали (например, для катушек): иначе все фазы были бы в одной фазе.
+            var voltage = separatePhasesAreThreePhase
+                ? Complex.FromPolarCoordinates(230, ThreePhaseAngle(i))
+                : new Complex(230, 0);
+            supplies.Add(new PassiveMarkerSource(phases[i], "L", neutral, "N", voltage));
+        }
+        // Три отдельных маркера фазы без нейтрали: симметричная трёхфазная сеть
+        // относительно виртуальной нейтрали (фазное напряжение 400 / √3).
+        if (phases.Count >= 3 && neutrals.Count == 0)
+        {
+            var phaseVoltage = 400.0 / Math.Sqrt(3.0);
+            for (var i = 0; i < 3; i++)
+                supplies.Add(new PassiveMarkerSource(phases[i], "L", virtualNeutral, "N",
+                    Complex.FromPolarCoordinates(phaseVoltage, ThreePhaseAngle(i))));
         }
         var pluses = project.Components.Where(c => c.Kind == ComponentKind.PowerPlus).ToList();
         var minuses = project.Components.Where(c => c.Kind == ComponentKind.PowerMinus).ToList();
@@ -1600,23 +1841,27 @@ public sealed class CircuitSimulator
 
         foreach (var composite in project.Components.Where(c => c.Kind is ComponentKind.PowerThreePhaseNeutral or ComponentKind.PowerThreePhaseNeutralEarth))
         {
-            supplies.Add(new PassiveMarkerSource(composite, "L1", composite, "N", Complex.FromPolarCoordinates(230, 0)));
-            supplies.Add(new PassiveMarkerSource(composite, "L2", composite, "N", Complex.FromPolarCoordinates(230, -2 * Math.PI / 3)));
-            supplies.Add(new PassiveMarkerSource(composite, "L3", composite, "N", Complex.FromPolarCoordinates(230, 2 * Math.PI / 3)));
+            supplies.Add(new PassiveMarkerSource(composite, "L1", composite, "N", Complex.FromPolarCoordinates(230, ThreePhaseAngle(0))));
+            supplies.Add(new PassiveMarkerSource(composite, "L2", composite, "N", Complex.FromPolarCoordinates(230, ThreePhaseAngle(1))));
+            supplies.Add(new PassiveMarkerSource(composite, "L3", composite, "N", Complex.FromPolarCoordinates(230, ThreePhaseAngle(2))));
         }
         foreach (var threePhase in project.Components.Where(c => c.Kind is ComponentKind.PowerThreePhase or ComponentKind.PowerThreePhaseEarth))
         {
             var neutral = neutrals.OrderBy(n => DistanceSquared(threePhase, n)).FirstOrDefault();
             if (neutral is not null)
             {
-                supplies.Add(new PassiveMarkerSource(threePhase, "L1", neutral, "N", Complex.FromPolarCoordinates(230, 0)));
-                supplies.Add(new PassiveMarkerSource(threePhase, "L2", neutral, "N", Complex.FromPolarCoordinates(230, -2 * Math.PI / 3)));
-                supplies.Add(new PassiveMarkerSource(threePhase, "L3", neutral, "N", Complex.FromPolarCoordinates(230, 2 * Math.PI / 3)));
+                supplies.Add(new PassiveMarkerSource(threePhase, "L1", neutral, "N", Complex.FromPolarCoordinates(230, ThreePhaseAngle(0))));
+                supplies.Add(new PassiveMarkerSource(threePhase, "L2", neutral, "N", Complex.FromPolarCoordinates(230, ThreePhaseAngle(1))));
+                supplies.Add(new PassiveMarkerSource(threePhase, "L3", neutral, "N", Complex.FromPolarCoordinates(230, ThreePhaseAngle(2))));
             }
             else
             {
-                supplies.Add(new PassiveMarkerSource(threePhase, "L1", threePhase, "L3", Complex.FromPolarCoordinates(400, -Math.PI / 6)));
-                supplies.Add(new PassiveMarkerSource(threePhase, "L2", threePhase, "L3", Complex.FromPolarCoordinates(400, -Math.PI / 2)));
+                // Маркер «Три фазы» / «Три фазы и земля» без нейтрали: все фазы
+                // задаём относительно виртуальной нейтрали, а не относительно L3.
+                var phaseVoltage = 400.0 / Math.Sqrt(3.0);
+                supplies.Add(new PassiveMarkerSource(threePhase, "L1", virtualNeutral, "N", Complex.FromPolarCoordinates(phaseVoltage, ThreePhaseAngle(0))));
+                supplies.Add(new PassiveMarkerSource(threePhase, "L2", virtualNeutral, "N", Complex.FromPolarCoordinates(phaseVoltage, ThreePhaseAngle(1))));
+                supplies.Add(new PassiveMarkerSource(threePhase, "L3", virtualNeutral, "N", Complex.FromPolarCoordinates(phaseVoltage, ThreePhaseAngle(2))));
             }
         }
         return supplies;
@@ -1657,8 +1902,6 @@ private void UpdateStatuses(ProjectDocument project)
                 or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC
                 or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC
                 or ComponentKind.TimerOnOffContactNO_NC or ComponentKind.OverloadNO)
-                _auxClosed[c.Id] = IsAuxContactClosed(project, c);
-            if (c.Kind is ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC or ComponentKind.OverloadNO)
                 _auxClosed[c.Id] = IsAuxContactClosed(project, c);
             else if (c.Kind == ComponentKind.ThermalRelayAuxNC)
                 _auxClosed[c.Id] = IsAuxContactClosed(project, new ComponentModel { Id = c.Id, Kind = ComponentKind.AuxContactNC, Tag = c.Tag });
@@ -1702,9 +1945,25 @@ private void UpdateStatuses(ProjectDocument project)
                 ComponentKind.AcSupply or ComponentKind.Supply24V => LocalizationService.Get(_sourceEnabled.GetValueOrDefault(c.Id) ? "Sim_Source_On" : "Sim_Source_Off"),
                 ComponentKind.Coil or ComponentKind.Lamp or ComponentKind.BlinkingLamp or ComponentKind.Bell or ComponentKind.Siren or ComponentKind.Motor or ComponentKind.DcMotor or 
                 ComponentKind.AcMotor or ComponentKind.AcMotor1P => LocalizationService.Get(IsEnergized(c.Id) ? "Sim_Load_On" : "Sim_Load_Off"),
+                ComponentKind.AcMotorStarDelta => GetStarDeltaStatus(c),
                 _ => LocalizationService.Get(IsEnergized(c.Id) ? "Sim_Generic_On" : "Sim_Generic_Off")
             };
         }
+    }
+
+    private string GetStarDeltaStatus(ComponentModel c)
+    {
+        if (!IsEnergized(c.Id)) return LocalizationService.Get("Sim_Load_Off");
+
+        var mode = GetMotorConnectionMode(c.Id) switch
+        {
+            MotorConnectionMode.Star => LocalizationService.Get("Sim_Motor_Star"),
+            MotorConnectionMode.Delta => LocalizationService.Get("Sim_Motor_Delta"),
+            _ => LocalizationService.Get("Sim_Load_On")
+        };
+        var uLine = GetVoltageBetween(c.Id, "U1", c.Id, "V1");
+        var uWinding = GetVoltageBetween(c.Id, "U1", c.Id, "U2");
+        return FormattableString.Invariant($"{mode} · {uLine:0.0} V / {uWinding:0.0} V");
     }
 
     private static string VoltageKey(Guid id, string terminalId) => $"{id:N}:{terminalId}";
