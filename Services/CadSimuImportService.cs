@@ -26,6 +26,7 @@ public sealed class CadSimuImportService
         [3000] = ComponentKind.PowerPhase,
         [3001] = ComponentKind.PowerNeutral,
         [3002] = ComponentKind.PowerEarth,
+        [3003] = ComponentKind.PowerPhaseNeutral,
         [3004] = ComponentKind.PowerThreePhase,
         [3005] = ComponentKind.PowerThreePhaseEarth,
         [3006] = ComponentKind.PowerThreePhaseNeutral,
@@ -39,7 +40,7 @@ public sealed class CadSimuImportService
         [6008] = ComponentKind.Breaker2P,
         [6009] = ComponentKind.Breaker3P,
         [6010] = ComponentKind.Breaker1P,
-        [6011] = ComponentKind.Breaker3PN,
+        [6011] = ComponentKind.Breaker1PN,
         [6014] = ComponentKind.Rcd1PN,
 
         [2000] = ComponentKind.Contactor2P,
@@ -66,6 +67,9 @@ public sealed class CadSimuImportService
         [8005] = ComponentKind.ToggleSwitchNC,
         [8006] = ComponentKind.LimitSwitchNC,
         [8008] = ComponentKind.ToggleSwitchNO,
+        [8009] = ComponentKind.ToggleSwitchNC,
+        [8016] = ComponentKind.OverloadNO,
+        [8017] = ComponentKind.ThermalRelayAuxNC,
         [8018] = ComponentKind.ThermalRelayAuxNO_NC,
 
         [9000] = ComponentKind.Coil,
@@ -105,6 +109,11 @@ public sealed class CadSimuImportService
             if (!TryReadIntPoint(record, 8, out var origin)) continue;
 
             var kind = ComponentKinds[record.Code];
+            if (record.Code == 1001 && record.Parts.Any(p =>
+                    p.Contains("U2", StringComparison.OrdinalIgnoreCase) ||
+                    p.Contains("W2", StringComparison.OrdinalIgnoreCase)))
+                kind = ComponentKind.AcMotorStarDelta;
+
             var tag = record.Parts.Skip(1).FirstOrDefault(p => p.StartsWith("-", StringComparison.Ordinal))?.Trim()
                       ?? (ComponentTerminals.IsPowerMarker(kind) ? "X1" : "Q1");
             tag = tag.TrimStart('-');
@@ -374,13 +383,13 @@ public sealed class CadSimuImportService
             6005 => isHorizontal ? (18, 6, 2, 0, 6) : (6, 18, 2, 6, 0),
             6006 => isHorizontal ? (18, 18, 4, 0, 6) : (18, 18, 4, 6, 0),
             6007 => isHorizontal ? (12, 12, 3, 0, 6) : (12, 12, 3, 6, 0),
-            6008 or 6014 => isHorizontal ? (21, 6, 2, 0, 6) : (6, 21, 2, 6, 0),
+            6008 or 6011 or 6014 => isHorizontal ? (21, 6, 2, 0, 6) : (6, 21, 2, 6, 0),
             6009 => isHorizontal ? (21, 12, 3, 0, 6) : (12, 21, 3, 6, 0),
-            6011 => isHorizontal ? (21, 18, 4, 0, 6) : (18, 21, 4, 6, 0),
             6000 or 6010 => isHorizontal ? (21, 0, 1, 0, 0) : (0, 21, 1, 0, 0),
             8018 or 7006 or 7010 => isHorizontal ? (12, 9, 2, 0, 9) : (9, 12, 2, 9, 0),
             8002 or 2007 => isHorizontal ? (12, 6, 2, 0, 6) : (6, 12, 2, 6, 0),
             1000 => (12, 0, 3, 6, 0),
+            1001 when kind == ComponentKind.AcMotorStarDelta => (12, 24, 3, 6, 0),
             1001 => (6, 0, 2, 6, 0),
             _ => isHorizontal ? (12, 0, 1, 0, 0) : (0, 12, 1, 0, 0)
         };
@@ -509,12 +518,9 @@ public sealed class CadSimuImportService
         Dictionary<int, double> mapX,
         Dictionary<int, double> mapY)
     {
+        // Режем длинные отрезки ТОЛЬКО по клеммам компонентов и явным узлам (4001/4002),
+        // чтобы пересекающиеся без точки провода не склеивались между собой.
         var splitPoints = new HashSet<CadPoint>(cadPinMap.Keys);
-        foreach (var s in rawSegments)
-        {
-            splitPoints.Add(s.Start);
-            splitPoints.Add(s.End);
-        }
 
         var splitSegments = new List<RawSegment>();
         var seenElementary = new HashSet<(CadPoint, CadPoint)>();
@@ -528,8 +534,10 @@ public sealed class CadSimuImportService
                 var y = s.Start.Y;
                 var minX = Math.Min(s.Start.X, s.End.X);
                 var maxX = Math.Max(s.Start.X, s.End.X);
-                var pts = splitPoints.Where(p => p.Y == y && p.X >= minX && p.X <= maxX)
+                var pts = splitPoints.Where(p => p.Y == y && p.X > minX && p.X < maxX)
                     .OrderBy(p => p.X).ToList();
+                pts.Insert(0, new CadPoint(minX, y));
+                pts.Add(new CadPoint(maxX, y));
                 for (var i = 0; i < pts.Count - 1; i++)
                     AddUniqueSegment(pts[i], pts[i + 1], s.ColorKey);
             }
@@ -538,8 +546,10 @@ public sealed class CadSimuImportService
                 var x = s.Start.X;
                 var minY = Math.Min(s.Start.Y, s.End.Y);
                 var maxY = Math.Max(s.Start.Y, s.End.Y);
-                var pts = splitPoints.Where(p => p.X == x && p.Y >= minY && p.Y <= maxY)
+                var pts = splitPoints.Where(p => p.X == x && p.Y > minY && p.Y < maxY)
                     .OrderBy(p => p.Y).ToList();
+                pts.Insert(0, new CadPoint(x, minY));
+                pts.Add(new CadPoint(x, maxY));
                 for (var i = 0; i < pts.Count - 1; i++)
                     AddUniqueSegment(pts[i], pts[i + 1], s.ColorKey);
             }
@@ -566,6 +576,8 @@ public sealed class CadSimuImportService
             lb.Add((s.Start, s.ColorKey));
         }
 
+        // Т-образные стыки, где сошлись концы 3+ отрезков без явной точки 4001,
+        // всё равно нужно соединить: иначе ветка обрывается в обходе графа.
         foreach (var (pt, neighbors) in graph)
         {
             if (neighbors.Count >= 3 && !cadPinMap.ContainsKey(pt))
@@ -582,7 +594,6 @@ public sealed class CadSimuImportService
             }
         }
 
-        var compById = components.ToDictionary(c => c.Id);
         var visitedEdges = new HashSet<(CadPoint, CadPoint)>();
 
         foreach (var (startPt, startTerm) in cadPinMap)
@@ -614,19 +625,17 @@ public sealed class CadSimuImportService
                     (startTerm.ComponentId == endTerm.ComponentId && startTerm.TerminalId == endTerm.TerminalId))
                     continue;
 
-                var startWorld = GetTerminalWorldPos(compById[startTerm.ComponentId], startTerm.TerminalId);
-                var endWorld = GetTerminalWorldPos(compById[endTerm.ComponentId], endTerm.TerminalId);
-
                 var waypoints = new List<WireWaypoint>();
-             foreach (var wp in rawWaypoints)
-                 waypoints.Add(new WireWaypoint { X = mapX[wp.X], Y = mapY[wp.Y] });
+                foreach (var wp in rawWaypoints)
+                    waypoints.Add(new WireWaypoint { X = mapX[wp.X], Y = mapY[wp.Y] });
 
-             for (var i = waypoints.Count - 1; i > 0; i--)
-             {
-                 if (Math.Abs(waypoints[i].X - waypoints[i - 1].X) < 0.5 &&
-                     Math.Abs(waypoints[i].Y - waypoints[i - 1].Y) < 0.5)
-                     waypoints.RemoveAt(i);
-             }
+                for (var i = waypoints.Count - 1; i > 0; i--)
+                {
+                    if (Math.Abs(waypoints[i].X - waypoints[i - 1].X) < 0.5 &&
+                        Math.Abs(waypoints[i].Y - waypoints[i - 1].Y) < 0.5)
+                        waypoints.RemoveAt(i);
+                }
+
                 resultWires.Add(new WireModel
                 {
                     StartComponentId = startTerm.ComponentId,

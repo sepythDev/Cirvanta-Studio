@@ -29,9 +29,16 @@ public partial class MainWindow : Window
     private string? _currentFilePath;
     private readonly CircuitSimulator _simulator = new();
     private readonly DispatcherTimer _blinkTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
-    private readonly DispatcherTimer _currentFlowTimer = new() { Interval = TimeSpan.FromMilliseconds(70) };
+    private readonly DispatcherTimer _currentFlowTimer = new() { Interval = TimeSpan.FromMilliseconds(35) };
     private double _currentDotOffset;
+    private double _acFlowPhase;
     private readonly List<CurrentFlowDotVisual> _currentFlowDots = new();
+
+    private sealed record SimComponentVisual(Canvas Visual, int StateHash, List<Control> AllControls);
+    private readonly Dictionary<Guid, SimComponentVisual> _simComponentCache = new();
+    private sealed record CachedWireVisual(List<Shape> ColoredShapes, List<Control> AllControls, string ColorHex, bool Selected);
+    private readonly Dictionary<Guid, CachedWireVisual> _simWireCache = new();
+
     private int _currentFlowTickCount;
     private bool _blinkOn = true;
     private string? _stickyShortCircuitMessage;
@@ -295,29 +302,20 @@ public partial class MainWindow : Window
         };
         BuildPalette();
         Dispatcher.UIThread.Post(UpdateLibraryHeight);
-        _currentFlowTimer.Interval = TimeSpan.FromMilliseconds(60);
+        _currentFlowTimer.Interval = TimeSpan.FromMilliseconds(35);
         _currentFlowTimer.Tick += (_, _) =>
         {
             try
             {
                 if (!_simulator.IsRunning || !_project.Wires.Any(IsCurrentFlowWire)) return;
-                _currentDotOffset = (_currentDotOffset + 0.8) % 24;
-                if (++_currentFlowTickCount >= 20)
+                _currentDotOffset = (_currentDotOffset + 1.8) % 24;
+                _acFlowPhase = (_acFlowPhase + 0.35) % (Math.PI * 2.0);
+                if (++_currentFlowTickCount >= 25)
                 {
                     _currentFlowTickCount = 0;
-                    var previousFlow = _project.Wires
-                        .Where(IsCurrentFlowWire)
-                        .Select(wire => (wire.Id, Forward: _simulator.IsCurrentFlowForward(wire.Id)))
-                        .ToHashSet();
                     _simulator.AdvanceCurrentFlowSequence();
-                    var nextFlow = _project.Wires
-                        .Where(IsCurrentFlowWire)
-                        .Select(wire => (wire.Id, Forward: _simulator.IsCurrentFlowForward(wire.Id)))
-                        .ToHashSet();
-                    if (previousFlow.SetEquals(nextFlow)) UpdateCurrentFlowDots();
-                    else Redraw();
                 }
-                else UpdateCurrentFlowDots();
+                UpdateCurrentFlowDots();
             }
             catch (Exception ex)
             {
@@ -1475,6 +1473,12 @@ public partial class MainWindow : Window
             {
                 AddLine(c, 18, 8, 23, 16, p, 1.7);
             }
+            c.Children.Add(new Line { StartPoint = new Point(9, 12), EndPoint = new Point(20, 12), Stroke = p, StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 1.5, 1.5 } });
+            c.Children.Add(new Polyline
+            {
+                Points = new PointCollection { new(9, 9), new(7, 9), new(7, 15), new(5, 15) },
+                Stroke = p, StrokeThickness = 1.3
+            });
         }
         else if (kind == ComponentKind.CrossoverSwitch)
         {
@@ -1870,6 +1874,12 @@ public partial class MainWindow : Window
     }
     private string WireColorHex(string key) => WireColors.FirstOrDefault(c => c.Key == key).Hex ?? "#8B4513";
 
+    private void SetPanelsForSimulation(bool running)
+    {
+        SetLibraryOpen(!running);
+        SetToolbarOpen(!running);
+    }
+
     private void StopSimulationInternal()
     {
         _stickyShortCircuitMessage = null;
@@ -1887,8 +1897,10 @@ public partial class MainWindow : Window
         _currentFlowTimer.Stop();
         _timerSimTimer.Stop();
         _currentDotOffset = 0;
+        _acFlowPhase = 0;
         _currentFlowTickCount = 0;
         UpdateSimulationButtons();
+        SetPanelsForSimulation(false);
     }
 
     private void SaveCurrentTabState()
@@ -3019,10 +3031,12 @@ private (WireModel Wire, int SegmentIndex, IReadOnlyList<Point> Path, ComponentM
             else
             {
                 _probeB = term;
-                var v = _simulator.GetVoltageBetween(
-                    _probeA.Value.ComponentId, _probeA.Value.TerminalId,
-                    _probeB.Value.ComponentId, _probeB.Value.TerminalId);
-                StatusText.Text = $"Замер: {v:0.0} V";
+                var aConnected = _simulator.IsTerminalConnectedToSource(_project, _probeA!.Value.ComponentId, _probeA.Value.TerminalId);
+                var bConnected = _simulator.IsTerminalConnectedToSource(_project, _probeB.Value.ComponentId, _probeB.Value.TerminalId);
+                var voltageText = (aConnected && bConnected)
+                    ? $"{_simulator.GetVoltageBetween(_probeA.Value.ComponentId, _probeA.Value.TerminalId, _probeB.Value.ComponentId, _probeB.Value.TerminalId):0.0} V"
+                    : "—";
+                StatusText.Text = $"Замер: {voltageText}";
             }
             Redraw();
             e.Handled = true;
@@ -5276,6 +5290,39 @@ private async void EditTimerComponent(ComponentModel timer)
         StatusText.Text = L("Rotated_Count", _selectedComponentIds.Count);
     }
 
+    private void RemoveControls(IEnumerable<Control> controls)
+    {
+        foreach (var control in controls) SchematicCanvas.Children.Remove(control);
+    }
+
+    private int ComputeComponentStateHash(ComponentModel c, string colorHex)
+    {
+        var selected = _selectedComponentIds.Contains(c.Id);
+        var isDimmed = !_simulator.IsEnergized(c.Id) && c.Kind != ComponentKind.WireJunction;
+        var contactClosed = c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P
+            ? _simulator.IsContactorClosed(c.Id, _project)
+            : c.Kind == ComponentKind.ThermalRelay
+                ? true
+                : _simulator.GetContactClosed(c.Id, c.Kind);
+
+        var poleMask = 0;
+        if (c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P)
+        {
+            var count = c.Kind == ComponentKind.Contactor2P ? 2 : c.Kind == ComponentKind.Contactor3P ? 3 : 4;
+            for (var p = 0; p < count; p++)
+                if (_simulator.IsContactorPoleConducting(c.Id, p)) poleMask |= 1 << p;
+        }
+
+        var bellOn = c.Kind == ComponentKind.Bell && _simulator.IsEnergized(c.Id);
+        var sirenOn = c.Kind == ComponentKind.Siren && _simulator.IsEnergized(c.Id);
+        var h1 = HashCode.Combine(colorHex, selected, isDimmed, contactClosed, poleMask, c.Tag, c.Rotation, c.X);
+        var h2 = HashCode.Combine(c.Y, _simulator.IsEnergized(c.Id), _simulator.IsTimerOutputActive(c.Id),
+            _simulator.GetMotorConnectionMode(c.Id), _simulator.IsMotorClockwise(c.Id),
+            _simulator.IsFuseBlown(c.Id), bellOn, sirenOn);
+        var h3 = HashCode.Combine(_blinkOn, c.Kind);
+        return HashCode.Combine(h1, h2, h3);
+    }
+
 private void Redraw()
     {
         try
@@ -5288,6 +5335,14 @@ private void Redraw()
             _currentFlowDots.Clear();
             _blinkingLampVisuals.Clear();
 
+            var simRunning = _simulator.IsRunning;
+            var simCacheFresh = simRunning && _simComponentCache.Count == 0 && _simWireCache.Count == 0;
+            if (!simRunning)
+            {
+                _simComponentCache.Clear();
+                _simWireCache.Clear();
+            }
+
             // The grid never changes, so it is built once and kept as the first children of the canvas.
             if (_gridCount < 0)
             {
@@ -5295,13 +5350,15 @@ private void Redraw()
                 DrawGrid();
                 _gridCount = SchematicCanvas.Children.Count;
             }
-            else if (SchematicCanvas.Children.Count > _gridCount)
+            else if ((!simRunning || simCacheFresh) && SchematicCanvas.Children.Count > _gridCount)
             {
                 SchematicCanvas.Children.RemoveRange(_gridCount, SchematicCanvas.Children.Count - _gridCount);
             }
 
+            var simDynamic = new List<Control>();
             var inlinePreview = GetActiveInlinePreview();
             var verticalWireSegments = new List<(Point A, Point B)>();
+            var wirePaths = new Dictionary<Guid, IReadOnlyList<Point>>(_project.Wires.Count);
             foreach (var w in _project.Wires)
             {
                 if (w.Id == _reconnectingWireId) continue;
@@ -5312,6 +5369,7 @@ private void Redraw()
                     TerminalPosition(ws, w.StartTerminalId),
                     TerminalPosition(we, w.EndTerminalId),
                     w.Waypoints?.Select(p => new Point(p.X, p.Y)));
+                wirePaths[w.Id] = wp;
                 for (var i = 0; i < wp.Count - 1; i++)
                 {
                     if (Math.Abs(wp[i].X - wp[i + 1].X) < 0.5)
@@ -5323,13 +5381,7 @@ private void Redraw()
             {
                 if (wire.Id == _reconnectingWireId) continue;
 
-                var start = _project.Components.FirstOrDefault(c => c.Id == wire.StartComponentId);
-                var end = _project.Components.FirstOrDefault(c => c.Id == wire.EndComponentId);
-                if (start is null || end is null) continue;
-
-                var a = TerminalPosition(start, wire.StartTerminalId);
-                var b = TerminalPosition(end, wire.EndTerminalId);
-                var path = BuildWirePath(a, b, wire.Waypoints?.Select(p => new Point(p.X, p.Y)));
+                if (!wirePaths.TryGetValue(wire.Id, out var path)) continue;
 
                 if (inlinePreview is { } ip && ip.Wire.Id == wire.Id)
                 {
@@ -5356,53 +5408,110 @@ private void Redraw()
                     }
                 }
 
-                DrawWirePath(path, WireColorHex(wire.ColorKey), selected: _selectedWireIds.Contains(wire.Id), verticalSegments: verticalWireSegments);
-                if (_simulator.IsRunning && _simulator.ShortCircuitWireIds.Contains(wire.Id))
+                var wireColor = WireColorHex(wire.ColorKey);
+                var selected = _selectedWireIds.Contains(wire.Id);
+                CachedWireVisual? cachedWire = null;
+                if (simRunning && _simWireCache.TryGetValue(wire.Id, out var existingWire))
                 {
-                    for (var i = 0; i < path.Count - 1; i++)
+                    cachedWire = existingWire;
+                    if (cachedWire.ColorHex != wireColor)
                     {
-                        var highlight = new Line
-                        {
-                            StartPoint = path[i],
-                            EndPoint = path[i + 1],
-                            Stroke = Brush("#EF4444"),
-                            StrokeThickness = 6.0,
-                            Opacity = _blinkOn ? 0.95 : 0.18,
-                            IsHitTestVisible = false
-                        };
-                        SchematicCanvas.Children.Add(highlight);
-                        _shortCircuitBlinkVisuals.Add(highlight);
+                        foreach (var shape in cachedWire.ColoredShapes) shape.Stroke = Brush(wireColor);
+                        cachedWire = cachedWire with { ColorHex = wireColor };
+                        _simWireCache[wire.Id] = cachedWire;
+                    }
+                    if (cachedWire.Selected != selected)
+                    {
+                        RemoveControls(cachedWire.AllControls);
+                        _simWireCache.Remove(wire.Id);
+                        cachedWire = null;
                     }
                 }
-                if (_simulator.IsRunning && IsCurrentFlowWire(wire))
-                    DrawCurrentFlowDots(path, _simulator.IsCurrentFlowForward(wire.Id));
-            }   
+
+                if (cachedWire is null)
+                {
+                    var startIdx = SchematicCanvas.Children.Count;
+                    DrawWirePath(path, wireColor, selected: selected, verticalSegments: verticalWireSegments);
+                    if (simRunning)
+                    {
+                        var added = SchematicCanvas.Children.Cast<Control>().Skip(startIdx).ToList();
+                        var colored = added
+                            .Where(s => s is Line || (s is Avalonia.Controls.Shapes.Path p && p.ZIndex == 10))
+                            .Cast<Shape>().ToList();
+                        _simWireCache[wire.Id] = new CachedWireVisual(colored, added, wireColor, selected);
+                    }
+                }
+
+                if (simRunning)
+                {
+                    if (_simulator.ShortCircuitWireIds.Contains(wire.Id))
+                    {
+                        for (var i = 0; i < path.Count - 1; i++)
+                        {
+                            var highlight = new Line
+                            {
+                                StartPoint = path[i],
+                                EndPoint = path[i + 1],
+                                Stroke = Brush("#EF4444"),
+                                StrokeThickness = 6.0,
+                                Opacity = _blinkOn ? 0.95 : 0.18,
+                                IsHitTestVisible = false
+                            };
+                            simDynamic.Add(highlight);
+                            _shortCircuitBlinkVisuals.Add(highlight);
+                        }
+                    }
+                    if (IsCurrentFlowWire(wire))
+                        DrawCurrentFlowDots(path, wire.Id, _simulator.IsWireDcCurrent(wire.Id), simDynamic);
+                }
+            }
 
             foreach (var c in _project.Components)
             {
-                var color = !_simulator.IsRunning && _selectedComponentIds.Contains(c.Id)
+                var color = !simRunning && _selectedComponentIds.Contains(c.Id)
                     ? "#2563EB"
                     : GetComponentColor(c);
-                DrawComponent(c, Brush(color));
-                if (_simulator.IsRunning && _simulator.ShortCircuitComponentIds.Contains(c.Id))
+                var stateHash = simRunning ? ComputeComponentStateHash(c, color) : 0;
+                SimComponentVisual? cachedComponent = null;
+                if (simRunning && _simComponentCache.TryGetValue(c.Id, out cachedComponent) &&
+                    cachedComponent.StateHash == stateHash)
+                {
+                    // Ничего не перерисовываем: визуал компонента ещё актуален.
+                }
+                else
+                {
+                    if (simRunning && cachedComponent is not null)
+                        RemoveControls(cachedComponent.AllControls);
+
+                    var startIdx = SchematicCanvas.Children.Count;
+                    DrawComponent(c, Brush(color));
+                    if (simRunning)
                     {
-                        var faultRect = new Rectangle
-                        {
-                            Width = 76,
-                            Height = 68,
-                            RadiusX = 6,
-                            RadiusY = 6,
-                            Stroke = Brush("#EF4444"),
-                            StrokeThickness = 2.5,
-                            Fill = Brush("#28EF4444"),
-                            Opacity = _blinkOn ? 0.95 : 0.18,
-                            IsHitTestVisible = false
-                        };
-                        Canvas.SetLeft(faultRect, c.X - 38);
-                        Canvas.SetTop(faultRect, c.Y - 34);
-                        SchematicCanvas.Children.Add(faultRect);
-                        _shortCircuitBlinkVisuals.Add(faultRect);
+                        var added = SchematicCanvas.Children.Cast<Control>().Skip(startIdx).ToList();
+                        var visual = added.FirstOrDefault() as Canvas ?? SchematicCanvas;
+                        _simComponentCache[c.Id] = new SimComponentVisual(visual, stateHash, added);
                     }
+                }
+
+                if (simRunning && _simulator.ShortCircuitComponentIds.Contains(c.Id))
+                {
+                    var faultRect = new Rectangle
+                    {
+                        Width = 76,
+                        Height = 68,
+                        RadiusX = 6,
+                        RadiusY = 6,
+                        Stroke = Brush("#EF4444"),
+                        StrokeThickness = 2.5,
+                        Fill = Brush("#28EF4444"),
+                        Opacity = _blinkOn ? 0.95 : 0.18,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(faultRect, c.X - 38);
+                    Canvas.SetTop(faultRect, c.Y - 34);
+                    simDynamic.Add(faultRect);
+                    _shortCircuitBlinkVisuals.Add(faultRect);
+                }
             }
             if (_isPlacingPaste && !_simulator.IsRunning && _clipboardComponents.Count > 0)
             {
@@ -5450,14 +5559,18 @@ private void Redraw()
                 }
             }
 
-            if (_simulator.IsRunning)
+            if (simRunning)
                 foreach (var shortPoint in _simulator.ShortCircuitPoints)
-                    DrawShortCircuitSpark(new Point(shortPoint.X, shortPoint.Y));
+                    DrawShortCircuitSpark(new Point(shortPoint.X, shortPoint.Y), simDynamic);
 
             DrawOverlay();
 
             ApplyZoomToSchematicText(SchematicCanvas);
-            if (OverlayCanvas is not null) ApplyZoomToSchematicText(OverlayCanvas);
+            if (OverlayCanvas is not null)
+            {
+                ApplyZoomToSchematicText(OverlayCanvas);
+                foreach (var control in simDynamic) OverlayCanvas.Children.Add(control);
+            }
         }
         catch (Exception ex)
         {
@@ -5620,8 +5733,12 @@ private void Redraw()
                 {
                     var pB = TerminalPosition(compB, bRef.TerminalId);
                     DrawProbePin(pB, "#1E293B");
-                    var v = _simulator.GetVoltageBetween(_probeA!.Value.ComponentId, _probeA.Value.TerminalId, bRef.ComponentId, bRef.TerminalId);
-                    var badge = new Border { Background = Brush(_darkTheme ? "#0F172A" : "#FFFFFF"), BorderBrush = Brush("#3B82F6"), BorderThickness = new Thickness(1.5), CornerRadius = new CornerRadius(5), Padding = new Thickness(7, 3), IsHitTestVisible = false, Child = new TextBlock { Text = $"{v:0.0} V", FontSize = 12, FontWeight = FontWeight.Bold, Foreground = Brush(_darkTheme ? "#F8FAFC" : "#0F172A"), Tag = "NoZoom" } };
+                    var aConnected = _simulator.IsTerminalConnectedToSource(_project, _probeA!.Value.ComponentId, _probeA.Value.TerminalId);
+                    var bConnected = _simulator.IsTerminalConnectedToSource(_project, bRef.ComponentId, bRef.TerminalId);
+                    var voltageText = (aConnected && bConnected)
+                        ? $"{_simulator.GetVoltageBetween(_probeA.Value.ComponentId, _probeA.Value.TerminalId, bRef.ComponentId, bRef.TerminalId):0.0} V"
+                        : "—";
+                    var badge = new Border { Background = Brush(_darkTheme ? "#0F172A" : "#FFFFFF"), BorderBrush = Brush("#3B82F6"), BorderThickness = new Thickness(1.5), CornerRadius = new CornerRadius(5), Padding = new Thickness(7, 3), IsHitTestVisible = false, Child = new TextBlock { Text = voltageText, FontSize = 12, FontWeight = FontWeight.Bold, Foreground = Brush(_darkTheme ? "#F8FAFC" : "#0F172A"), Tag = "NoZoom" } };
                     Canvas.SetLeft(badge, pB.X + 12); Canvas.SetTop(badge, pB.Y - 22);
                     overlay.Children.Add(badge);
                 }
@@ -6046,13 +6163,27 @@ private void Redraw()
                         if (cx - jumpRadius > curX + 0.5)
                             AddWireSegment(curX, y, cx - jumpRadius, y, strokeColor, dash, thickness, opacity);
 
+                        var arcGeom = Geometry.Parse(FormattableString.Invariant(
+                            $"M {cx - jumpRadius},{y} A {jumpRadius},{jumpRadius} 0 0,1 {cx + jumpRadius},{y}"));
+
+                        // Подложка цветом фона под дугой, чтобы нижний провод не просвечивал
+                        var maskArc = new Avalonia.Controls.Shapes.Path
+                        {
+                            Data = arcGeom,
+                            Stroke = Brush(_darkTheme ? "#1E2127" : "#FFFFFF"),
+                            StrokeThickness = thickness + 3.0,
+                            ZIndex = 9,
+                            IsHitTestVisible = false
+                        };
+                        ActiveCanvas.Children.Add(maskArc);
+
                         var arc = new Avalonia.Controls.Shapes.Path
                         {
-                            Data = Geometry.Parse(FormattableString.Invariant(
-                                $"M {cx - jumpRadius},{y} A {jumpRadius},{jumpRadius} 0 0,1 {cx + jumpRadius},{y}")),
+                            Data = arcGeom,
                             Stroke = Brush(strokeColor),
                             StrokeThickness = thickness,
                             Opacity = opacity,
+                            ZIndex = 10,
                             IsHitTestVisible = false
                         };
                         ActiveCanvas.Children.Add(arc);
@@ -6113,7 +6244,7 @@ private void Redraw()
         SchematicCanvas.Children.Add(label);
     }
 
-    private void DrawCurrentFlowDots(IReadOnlyList<Point> points, bool forward)
+    private void DrawCurrentFlowDots(IReadOnlyList<Point> points, Guid wireId, bool isDc, ICollection<Control> target)
     {
         const double spacing = 24;
         const double inset = 6;
@@ -6137,29 +6268,45 @@ private void Redraw()
                 Stroke = Brush("#854D0E"), StrokeThickness = 0.8,
                 IsHitTestVisible = false
             };
-            SchematicCanvas.Children.Add(dot);
-            _currentFlowDots.Add(new CurrentFlowDotVisual(dot, segments, totalLength, distance, forward));
+            target.Add(dot);
+            _currentFlowDots.Add(new CurrentFlowDotVisual(dot, segments, totalLength, distance, wireId, isDc));
         }
 
         UpdateCurrentFlowDots();
     }
+
     private void UpdateCurrentFlowDots()
     {
         const double spacing = 24;
         const double inset = 6;
-        var phase = _currentDotOffset % spacing;
+        var dcPhase = _currentDotOffset % spacing;
+        var acOscillation = Math.Sin(_acFlowPhase) * (spacing * 0.42);
+
         foreach (var flowDot in _currentFlowDots)
         {
             double distance;
-            if (flowDot.TotalLength < spacing + inset * 2)
+            if (flowDot.IsDc)
             {
-                var span = Math.Max(0.1, flowDot.TotalLength - inset * 2);
-                distance = inset + (flowDot.BaseDistance - inset + phase) % span;
+                if (flowDot.TotalLength < spacing + inset * 2)
+                {
+                    var span = Math.Max(0.1, flowDot.TotalLength - inset * 2);
+                    distance = inset + (flowDot.BaseDistance - inset + dcPhase) % span;
+                }
+                else
+                {
+                    distance = flowDot.BaseDistance + dcPhase;
+                    if (distance >= flowDot.TotalLength - inset)
+                    {
+                        flowDot.Element.IsVisible = false;
+                        continue;
+                    }
+                }
             }
             else
             {
-                distance = flowDot.BaseDistance + phase;
-                if (distance >= flowDot.TotalLength - inset)
+                // Переменный ток: колебание туда-сюда вокруг исходной позиции
+                distance = flowDot.BaseDistance + acOscillation;
+                if (distance < inset || distance >= flowDot.TotalLength - inset)
                 {
                     flowDot.Element.IsVisible = false;
                     continue;
@@ -6167,7 +6314,8 @@ private void Redraw()
             }
 
             flowDot.Element.IsVisible = true;
-            var pathDistance = flowDot.Forward ? distance : flowDot.TotalLength - distance;
+            var forward = _simulator.IsCurrentFlowForward(flowDot.WireId);
+            var pathDistance = forward ? distance : flowDot.TotalLength - distance;
             var remaining = pathDistance;
             var lastSegmentIndex = flowDot.Segments.Count - 1;
             for (var i = 0; i < flowDot.Segments.Count; i++)
@@ -6206,14 +6354,15 @@ private void Redraw()
         IReadOnlyList<(Point Start, Point End, double Length)> Segments,
         double TotalLength,
         double BaseDistance,
-        bool Forward);
+        Guid WireId,
+        bool IsDc);
 
     private bool IsCurrentFlowWire(WireModel wire)
     {
         return _simulator.IsWireCarryingCurrent(wire.Id);
     }
 
-    private void DrawShortCircuitSpark(Point center)
+    private void DrawShortCircuitSpark(Point center, ICollection<Control> target)
     {
         var glow = new Ellipse
         {
@@ -6221,7 +6370,7 @@ private void Redraw()
             IsHitTestVisible = false
         };
         Canvas.SetLeft(glow, center.X - 12); Canvas.SetTop(glow, center.Y - 12);
-        SchematicCanvas.Children.Add(glow);
+        target.Add(glow);
         var spark = new Polygon
         {
             Points = new PointCollection
@@ -6236,7 +6385,7 @@ private void Redraw()
             Fill = Brush("#FACC15"), Stroke = Brush("#EA580C"), StrokeThickness = 1.5,
             IsHitTestVisible = false
         };
-        SchematicCanvas.Children.Add(spark);
+        target.Add(spark);
     }
 
     private void AddWireSegment(double x1, double y1, double x2, double y2, string colorHex, DoubleCollection? dash, double thickness, double opacity)
@@ -6530,10 +6679,10 @@ private void Redraw()
             case ComponentKind.TextLabel:
             {
                 if (_editingTextComponent?.Id == c.Id) break;
-                var txt = string.IsNullOrWhiteSpace(c.Tag) ? L("Tool_Text_Default") : c.Tag;
+                if (string.IsNullOrWhiteSpace(c.Tag)) break;
                 var tb = new TextBlock
                 {
-                    Text = txt,
+                    Text = c.Tag,
                     FontSize = c.FontSize > 0 ? c.FontSize : 13,
                     FontWeight = FontWeight.Medium,
                     Foreground = stroke,
@@ -6707,8 +6856,7 @@ private void Redraw()
             case ComponentKind.ToggleSwitchNO:
             case ComponentKind.ToggleSwitchNC:
                 var switchNumbers = GetContactTerminalNumbers(c);
-                var switchContactKind = c.Kind == ComponentKind.ToggleSwitchNC ? ComponentKind.AuxContactNC : ComponentKind.AuxContactNO;
-                DrawContactSymbol(group, stroke, contactClosed, switchContactKind, switchNumbers.Item1, switchNumbers.Item2);
+                DrawContactSymbol(group, stroke, contactClosed, c.Kind, switchNumbers.Item1, switchNumbers.Item2);
                 break;
             case ComponentKind.ToggleSwitchNO_NC:
             {
@@ -7237,9 +7385,10 @@ private void Redraw()
                 ComponentKind.ThermalRelay => 48.0,
                 _ => poleSpacing * (poleCount - 1) / 2.0 + 16.0
             };
-            var labelText = c.Kind is ComponentKind.ThermalRelay or ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P
-                ? (c.Tag.StartsWith('-') ? c.Tag : $"-{c.Tag}")
-                : c.Tag;
+            var labelText = string.IsNullOrWhiteSpace(c.Tag)
+                ? c.Tag
+                : c.Tag.StartsWith('-') ? c.Tag : $"-{c.Tag}";
+            AddLeftSideLabel(c, labelText, leftDist, 9);
 
             // У Unifilar цифры клемм не рисуются (как на образце)
             if (c.Kind != ComponentKind.BreakerUnifilar)
@@ -7280,9 +7429,10 @@ private void Redraw()
         else if (c.Kind is ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC)
             AddLeftSideLabel(c, c.Tag, 30, 9);
         else if (c.Kind is ComponentKind.PushButtonNO or ComponentKind.PushButtonNC or ComponentKind.PushButtonNO_NC or ComponentKind.PushButtonCon
+            or ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC
             or ComponentKind.LimitSwitchNO or ComponentKind.LimitSwitchNC or ComponentKind.CrossoverSwitch)
-            AddLeftSideLabel(c, c.Tag, 48, 9);
-        else if (c.Kind is ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC or ComponentKind.ToggleSwitchCon
+            AddLeftSideLabel(c, c.Tag, 42, 9);
+        else if (c.Kind is ComponentKind.ToggleSwitchCon
             or ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.ConContact or ComponentKind.OverloadNC
             or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC)
             AddLeftSideLabel(c, c.Tag, 18, 9);
@@ -8557,7 +8707,10 @@ private void ApplyZoomToSchematicText(Panel panel)
         double terminalNumberX = 39)
     {
         bool isPushButton = kind is ComponentKind.PushButtonNO or ComponentKind.PushButtonNC;
-        bool isPressed = kind == ComponentKind.PushButtonNC ? !closed : closed;
+        bool isToggleSwitch = kind is ComponentKind.ToggleSwitchNO or ComponentKind.ToggleSwitchNC;
+        bool isNormallyClosed = kind is ComponentKind.PushButtonNC or ComponentKind.AuxContactNC
+            or ComponentKind.ToggleSwitchNC or ComponentKind.OverloadNC;
+        bool isPressed = isNormallyClosed ? !closed : closed;
 
         // Match the supplied reference drawing:
         // upper fixed contact on the right, slanted moving blade on the left,
@@ -8565,8 +8718,6 @@ private void ApplyZoomToSchematicText(Panel panel)
         AddLine(group, 50, 2, 50, 21, stroke, contactThickness);
         AddLine(group, 50, 38, 50, 62, stroke, contactThickness);
 
-        var isNormallyClosed = kind is ComponentKind.PushButtonNC or ComponentKind.AuxContactNC
-            or ComponentKind.ToggleSwitchNC or ComponentKind.OverloadNC;
         if (isNormallyClosed)
         {
             // Keep the NC blade fixed; pressing/opening it only removes the bridge.
@@ -8582,12 +8733,12 @@ private void ApplyZoomToSchematicText(Panel panel)
         else
             AddLine(group, 38, 20, 50, 38, stroke, contactThickness);
 
-        if (isPushButton && drawActuator)
+        if ((isPushButton || isToggleSwitch) && drawActuator)
         {
             var actuatorShift = isPressed ? 3.0 : 0.0;
             group.Children.Add(new Line
             {
-                StartPoint = new Point(26 + actuatorShift, 28),
+                StartPoint = new Point((isToggleSwitch ? 21 : 26) + actuatorShift, 28),
                 EndPoint = new Point(43 + actuatorShift, 28),
                 Stroke = stroke,
                 StrokeThickness = 1.7,
@@ -8595,17 +8746,37 @@ private void ApplyZoomToSchematicText(Panel panel)
                 IsHitTestVisible = false
             });
 
-            var eLabel = new TextBlock
+            if (isPushButton)
             {
-                Text = "E",
-                Foreground = stroke,
-                FontSize = 13,
-                FontStyle = FontStyle.Italic,
-                Tag = "NoZoom"
-            };
-            Canvas.SetLeft(eLabel, 15 + actuatorShift);
-            Canvas.SetTop(eLabel, 18);
-            group.Children.Add(eLabel);
+                var eLabel = new TextBlock
+                {
+                    Text = "E",
+                    Foreground = stroke,
+                    FontSize = 13,
+                    FontStyle = FontStyle.Italic,
+                    Tag = "NoZoom"
+                };
+                Canvas.SetLeft(eLabel, 15 + actuatorShift);
+                Canvas.SetTop(eLabel, 18);
+                group.Children.Add(eLabel);
+            }
+            else
+            {
+                // Ступенька переключателя (как на символах CADe SIMU)
+                group.Children.Add(new Polyline
+                {
+                    Points = new PointCollection
+                    {
+                        new(22 + actuatorShift, 22),
+                        new(18 + actuatorShift, 22),
+                        new(18 + actuatorShift, 34),
+                        new(14 + actuatorShift, 34)
+                    },
+                    Stroke = stroke,
+                    StrokeThickness = 1.7,
+                    IsHitTestVisible = false
+                });
+            }
         }
 
         if (showTerminalNumbers)
@@ -9056,11 +9227,13 @@ private void ResetSimIndicator()
         _simulator.Start(_project);
         _blinkOn = true;
         _currentDotOffset = 0;
+        _acFlowPhase = 0;
         _currentFlowTickCount = 0;
         _blinkTimer.Start();
         _currentFlowTimer.Start();
         _timerSimTimer.Start();
         UpdateSimulationButtons();
+        SetPanelsForSimulation(true);
         Redraw();
         CheckAndNotifyShortCircuit();
         StatusText.Text = _simulator.Message;
@@ -9079,12 +9252,14 @@ private void ResetSimIndicator()
         if (ShortCircuitCallout is not null) ShortCircuitCallout.IsVisible = false;
 
         UpdateSimulationButtons();
+        SetPanelsForSimulation(false);
         Redraw();
         _blinkTimer.Stop();
         _blinkOn = true;
         _currentFlowTimer.Stop();
         _timerSimTimer.Stop();
         _currentDotOffset = 0;
+        _acFlowPhase = 0;
         _currentFlowTickCount = 0;
         StatusText.Text = L("Sim_Stopped_Edit_Ready");
     }
@@ -9414,16 +9589,18 @@ private void ResetSimIndicator()
 
             var openedPath = isCadSimu ? null : fileName;
 
-            // Если сейчас открыта ровно одна пустая вкладка "Untitled" без действий — замещаем её.
+            // Если текущая вкладка без имени ещё пустая — открываем файл прямо в ней.
             // Иначе — открываем файл в новой вкладке справа.
-            if (_tabs.Count == 1 && _activeTab is { FilePath: null } singleTab &&
-                _project.Components.Count == 0 && _project.Wires.Count == 0 && _undoStack.Count == 0)
+            if (_activeTab is { FilePath: null } emptyTab &&
+                _project.Components.Count == 0 && _project.Wires.Count == 0)
             {
-                singleTab.Project = loadedProject;
-                singleTab.FilePath = openedPath;
-                singleTab.CameraInitialized = false;
+                emptyTab.Project = loadedProject;
+                emptyTab.FilePath = openedPath;
+                emptyTab.IsDirty = false;
+                emptyTab.UndoStack.Clear();
+                emptyTab.CameraInitialized = false;
                 _activeTab = null;
-                SwitchToTab(singleTab);
+                SwitchToTab(emptyTab);
             }
             else
             {
@@ -9463,6 +9640,7 @@ private void ResetSimIndicator()
             {
                 var listed = string.Join(Environment.NewLine, unsupportedCadParts.Take(12));
                 var suffix = unsupportedCadParts.Length > 12 ? L("Unsupported_More", unsupportedCadParts.Length - 12) : "";
+                await ShowMessageAsync(L("Unsupported_Title"), L("Unsupported_Body", listed + suffix));
             }
         }
         catch (Exception ex)

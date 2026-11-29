@@ -76,8 +76,9 @@ public sealed class CircuitSimulator
     private readonly Dictionary<string, Complex> _terminalComplexVoltages = new();
     private readonly HashSet<Guid> _energizedWires = new();
     private readonly HashSet<Guid> _currentWires = new();
+    private readonly HashSet<Guid> _dcCurrentWires = new();
     private readonly Dictionary<Guid, bool> _currentWireDirections = new();
-    private readonly List<List<List<(Guid WireId, bool Forward)>>> _currentFlowSequences = new();
+    private readonly List<List<List<(Guid WireId, bool Forward, bool IsDc)>>> _currentFlowSequences = new();
     private int _currentFlowSequenceIndex;
     private List<(TerminalNode A, TerminalNode B)> _conductingPairs = new();
 
@@ -141,6 +142,7 @@ public sealed class CircuitSimulator
         _terminalComplexVoltages.Clear();
         _energizedWires.Clear();
         _currentWires.Clear();
+        _dcCurrentWires.Clear();
         _currentWireDirections.Clear();
         _currentFlowSequences.Clear();
         _currentFlowSequenceIndex = 0;
@@ -176,6 +178,7 @@ public sealed class CircuitSimulator
         _conSwitchedToNo.Clear();
         _energizedWires.Clear();
         _currentWires.Clear();
+        _dcCurrentWires.Clear();
         _currentWireDirections.Clear();
         _currentFlowSequences.Clear();
         _currentFlowSequenceIndex = 0;
@@ -203,6 +206,7 @@ public sealed class CircuitSimulator
     }
     public bool IsWireEnergized(Guid id) => _energizedWires.Contains(id);
     public bool IsWireCarryingCurrent(Guid id) => _currentWires.Contains(id);
+    public bool IsWireDcCurrent(Guid id) => _dcCurrentWires.Contains(id);
     public bool IsCurrentFlowForward(Guid id) => _currentWireDirections.GetValueOrDefault(id, true);
     public void AdvanceCurrentFlowSequence()
     {
@@ -246,6 +250,30 @@ public sealed class CircuitSimulator
         return Complex.Abs(va - vb);
     }
 
+    public bool IsTerminalConnectedToSource(ProjectDocument project, Guid componentId, string terminalId)
+    {
+        if (!IsRunning) return false;
+        var union = BuildWireUnion(project);
+        foreach (var pair in _conductingPairs)
+            union.Union(pair.A, pair.B);
+
+        var targetRoot = union.Find(new TerminalNode(componentId, terminalId));
+
+        foreach (var source in project.Components.Where(c => IsSource(c.Kind) && _sourceEnabled.GetValueOrDefault(c.Id)))
+        {
+            if (union.Find(new TerminalNode(source.Id, "R")) == targetRoot) return true;
+            if (GetLiveTerminalIds(source).Any(t => union.Find(new TerminalNode(source.Id, t)) == targetRoot)) return true;
+        }
+
+        foreach (var marker in GetPassiveMarkerSupplies(project))
+        {
+            if (union.Find(new TerminalNode(marker.LiveComponent.Id, marker.LiveTerminalId)) == targetRoot) return true;
+            if (union.Find(new TerminalNode(marker.ReturnComponent.Id, marker.ReturnTerminalId)) == targetRoot) return true;
+        }
+
+        return false;
+    }
+
     public void SetButton(Guid id, bool pressed, ProjectDocument project)
     {
         if (!IsRunning || !_pressedButtons.ContainsKey(id)) return;
@@ -266,7 +294,26 @@ public sealed class CircuitSimulator
     public void ToggleContactSwitch(Guid id, ProjectDocument project)
     {
         if (!IsRunning || !_switchClosed.ContainsKey(id)) return;
-        _switchClosed[id] = !_switchClosed[id];
+        var source = project.Components.FirstOrDefault(c => c.Id == id);
+        if (source is null) return;
+
+        bool IsSwitchGroupKind(ComponentKind k) =>
+            IsContactSwitch(k) || k is ComponentKind.LimitSwitchNO or ComponentKind.LimitSwitchNC;
+
+        bool IsNormallyClosedSwitch(ComponentKind k) =>
+            k is ComponentKind.ToggleSwitchNC or ComponentKind.LimitSwitchNC;
+
+        // Определяем, в какое логическое состояние переходим: активирован или сброшен
+        var sourceWasActivated = IsNormallyClosedSwitch(source.Kind)
+            ? !_switchClosed[source.Id]
+            : _switchClosed[source.Id];
+        var nextActivated = !sourceWasActivated;
+
+        foreach (var c in project.Components.Where(c => IsSwitchGroupKind(c.Kind) && TagMatches(c, source.Tag)))
+        {
+            _switchClosed[c.Id] = IsNormallyClosedSwitch(c.Kind) ? !nextActivated : nextActivated;
+        }
+
         Solve(project);
     }
 
@@ -763,6 +810,7 @@ public sealed class CircuitSimulator
     {
         _currentFlowSequences.Clear();
         _currentWires.Clear();
+        _dcCurrentWires.Clear();
         _currentWireDirections.Clear();
 
         var activeLoads = project.Components.Where(c => IsLoad(c.Kind) && IsEnergized(c.Id)).ToList();
@@ -900,32 +948,36 @@ public sealed class CircuitSimulator
             return route;
         }
 
-        // 1. Collect all single-phase / DC supply pairs: (Live, Return)
-        var singlePhaseSupplies = new List<(TerminalNode Live, TerminalNode Return)>();
+        static List<(Guid WireId, bool Forward, bool IsDc)> WithDc(
+            List<(Guid WireId, bool Forward)> route, bool isDc) =>
+            route.Select(x => (x.WireId, x.Forward, isDc)).ToList();
+
+        // 1. Collect all single-phase / DC supply pairs: (Live, Return, IsDc)
+        var singlePhaseSupplies = new List<(TerminalNode Live, TerminalNode Return, bool IsDc)>();
 
         foreach (var source in project.Components.Where(c => c.Kind == ComponentKind.AcSupply && _sourceEnabled.GetValueOrDefault(c.Id)))
         {
             var returnNode = new TerminalNode(source.Id, "R");
             if (source.Phases == 3)
             {
-                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L"), returnNode));
-                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L2"), returnNode));
-                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L3"), returnNode));
+                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L"), returnNode, false));
+                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L2"), returnNode, false));
+                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L3"), returnNode, false));
             }
             else
             {
-                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L"), returnNode));
+                singlePhaseSupplies.Add((new TerminalNode(source.Id, "L"), returnNode, false));
             }
         }
 
         foreach (var source in project.Components.Where(c => c.Kind == ComponentKind.Supply24V && _sourceEnabled.GetValueOrDefault(c.Id)))
         {
-            singlePhaseSupplies.Add((new TerminalNode(source.Id, "L"), new TerminalNode(source.Id, "R")));
+            singlePhaseSupplies.Add((new TerminalNode(source.Id, "L"), new TerminalNode(source.Id, "R"), true));
         }
 
         foreach (var c in project.Components.Where(c => c.Kind is ComponentKind.PowerPhaseNeutral or ComponentKind.PowerPhaseNeutralEarth))
         {
-            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L"), new TerminalNode(c.Id, "N")));
+            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L"), new TerminalNode(c.Id, "N"), false));
         }
 
         var phases = project.Components.Where(c => c.Kind == ComponentKind.PowerPhase).ToList();
@@ -934,7 +986,7 @@ public sealed class CircuitSimulator
         {
             foreach (var neutral in neutrals)
             {
-                singlePhaseSupplies.Add((new TerminalNode(phase.Id, "L"), new TerminalNode(neutral.Id, "N")));
+                singlePhaseSupplies.Add((new TerminalNode(phase.Id, "L"), new TerminalNode(neutral.Id, "N"), false));
             }
         }
 
@@ -944,24 +996,24 @@ public sealed class CircuitSimulator
         {
             foreach (var minus in minuses)
             {
-                singlePhaseSupplies.Add((new TerminalNode(plus.Id, "+"), new TerminalNode(minus.Id, "−")));
+                singlePhaseSupplies.Add((new TerminalNode(plus.Id, "+"), new TerminalNode(minus.Id, "−"), true));
             }
         }
 
         foreach (var c in project.Components.Where(c => c.Kind is ComponentKind.PowerThreePhaseNeutral or ComponentKind.PowerThreePhaseNeutralEarth))
         {
-            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L1"), new TerminalNode(c.Id, "N")));
-            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L2"), new TerminalNode(c.Id, "N")));
-            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L3"), new TerminalNode(c.Id, "N")));
+            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L1"), new TerminalNode(c.Id, "N"), false));
+            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L2"), new TerminalNode(c.Id, "N"), false));
+            singlePhaseSupplies.Add((new TerminalNode(c.Id, "L3"), new TerminalNode(c.Id, "N"), false));
         }
 
         foreach (var threePhase in project.Components.Where(c => c.Kind is ComponentKind.PowerThreePhase or ComponentKind.PowerThreePhaseEarth))
         {
             foreach (var neutral in neutrals)
             {
-                singlePhaseSupplies.Add((new TerminalNode(threePhase.Id, "L1"), new TerminalNode(neutral.Id, "N")));
-                singlePhaseSupplies.Add((new TerminalNode(threePhase.Id, "L2"), new TerminalNode(neutral.Id, "N")));
-                singlePhaseSupplies.Add((new TerminalNode(threePhase.Id, "L3"), new TerminalNode(neutral.Id, "N")));
+                singlePhaseSupplies.Add((new TerminalNode(threePhase.Id, "L1"), new TerminalNode(neutral.Id, "N"), false));
+                singlePhaseSupplies.Add((new TerminalNode(threePhase.Id, "L2"), new TerminalNode(neutral.Id, "N"), false));
+                singlePhaseSupplies.Add((new TerminalNode(threePhase.Id, "L3"), new TerminalNode(neutral.Id, "N"), false));
             }
         }
 
@@ -990,16 +1042,16 @@ public sealed class CircuitSimulator
         var activeSinglePhaseLoads = activeLoads.Where(c => c.Kind is not (ComponentKind.AcMotor or ComponentKind.AcMotorStarDelta)).ToList();
 
         // Find routes for single-phase / DC loads
-        var singlePhaseRoutes = new List<List<(Guid WireId, bool Forward)>>();
+        var singlePhaseRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>();
         foreach (var load in activeSinglePhaseLoads)
         {
-            List<(Guid WireId, bool Forward)>? bestRoute = null;
+            List<(Guid WireId, bool Forward, bool IsDc)>? bestRoute = null;
             foreach (var supply in singlePhaseSupplies)
             {
                 var route = FindRoute(supply.Live, supply.Return, load.Id);
                 if (route is { Count: > 0 })
                 {
-                    bestRoute = route;
+                    bestRoute = WithDc(route, supply.IsDc);
                     break;
                 }
             }
@@ -1015,7 +1067,7 @@ public sealed class CircuitSimulator
                         var route = FindRoute(from, to, load.Id);
                         if (route is { Count: > 0 })
                         {
-                            bestRoute = route;
+                            bestRoute = WithDc(route, false);
                             break;
                         }
                     }
@@ -1031,7 +1083,7 @@ public sealed class CircuitSimulator
         // Шаг 0: втекает по P1 -> вытекает одновременно по P2 и P3
         // Шаг 1: втекает по P2 -> вытекает одновременно по P3 и P1
         // Шаг 2: втекает по P3 -> вытекает одновременно по P1 и P2
-        var threePhaseStepRoutes = new List<List<(Guid WireId, bool Forward)>>[3]
+        var threePhaseStepRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>[3]
         {
             new(),
             new(),
@@ -1056,14 +1108,14 @@ public sealed class CircuitSimulator
 
                 if (r0_12 is not null || r0_13 is not null || r1_23 is not null || r2_31 is not null)
                 {
-                    if (r0_12 is not null) threePhaseStepRoutes[0].Add(r0_12);
-                    if (r0_13 is not null) threePhaseStepRoutes[0].Add(r0_13);
+                    if (r0_12 is not null) threePhaseStepRoutes[0].Add(WithDc(r0_12, false));
+                    if (r0_13 is not null) threePhaseStepRoutes[0].Add(WithDc(r0_13, false));
 
-                    if (r1_23 is not null) threePhaseStepRoutes[1].Add(r1_23);
-                    if (r1_21 is not null) threePhaseStepRoutes[1].Add(r1_21);
+                    if (r1_23 is not null) threePhaseStepRoutes[1].Add(WithDc(r1_23, false));
+                    if (r1_21 is not null) threePhaseStepRoutes[1].Add(WithDc(r1_21, false));
 
-                    if (r2_31 is not null) threePhaseStepRoutes[2].Add(r2_31);
-                    if (r2_32 is not null) threePhaseStepRoutes[2].Add(r2_32);
+                    if (r2_31 is not null) threePhaseStepRoutes[2].Add(WithDc(r2_31, false));
+                    if (r2_32 is not null) threePhaseStepRoutes[2].Add(WithDc(r2_32, false));
                     break;
                 }
             }
@@ -1075,7 +1127,7 @@ public sealed class CircuitSimulator
         {
             for (var step = 0; step < 3; step++)
             {
-                var frameRoutes = new List<List<(Guid WireId, bool Forward)>>();
+                var frameRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>();
                 frameRoutes.AddRange(singlePhaseRoutes);
                 frameRoutes.AddRange(threePhaseStepRoutes[step]);
                 if (frameRoutes.Count > 0)
@@ -1094,15 +1146,17 @@ public sealed class CircuitSimulator
     private void RefreshCurrentFlowWires()
     {
         _currentWires.Clear();
+        _dcCurrentWires.Clear();
         _currentWireDirections.Clear();
         if (_currentFlowSequences.Count == 0) return;
         var index = Math.Clamp(_currentFlowSequenceIndex, 0, _currentFlowSequences.Count - 1);
         foreach (var route in _currentFlowSequences[index])
         {
-            foreach (var (wireId, forward) in route)
+            foreach (var (wireId, forward, isDc) in route)
             {
                 _currentWires.Add(wireId);
                 _currentWireDirections[wireId] = forward;
+                if (isDc) _dcCurrentWires.Add(wireId);
             }
         }
     }
