@@ -44,8 +44,6 @@ public enum ComponentKind
     SurgeProtector1P,
     SurgeProtector3PN,
 
-    // Passive power-connection markers. They expose labelled terminals;
-    // actual voltage is provided by AcSupply / Supply24V components.
     PowerPhase,
     PowerNeutral,
     PowerEarth,

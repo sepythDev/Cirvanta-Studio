@@ -5344,8 +5344,13 @@ private void Redraw()
             }
 
             // The grid never changes, so it is built once and kept as the first children of the canvas.
+            // When it is rebuilt (e.g. on a theme switch) the whole canvas is cleared, so the
+            // simulation caches must be invalidated as well — otherwise wires whose colour did
+            // not change would be skipped and mask-arc backings would keep the old background.
             if (_gridCount < 0)
             {
+                _simComponentCache.Clear();
+                _simWireCache.Clear();
                 SchematicCanvas.Children.Clear();
                 DrawGrid();
                 _gridCount = SchematicCanvas.Children.Count;
@@ -9358,6 +9363,8 @@ private void ResetSimIndicator()
             tabsBar.BorderBrush = dark ? Brush("#353B48") : Brush("#E2E8F0");
         }
         RebuildTabs();
+        _simComponentCache.Clear();
+        _simWireCache.Clear();
         _gridCount = -1;
         Redraw();
     }

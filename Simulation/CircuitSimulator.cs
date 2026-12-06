@@ -1078,66 +1078,34 @@ public sealed class CircuitSimulator
             if (bestRoute is not null) singlePhaseRoutes.Add(bestRoute);
         }
 
-        // Find routes for three-phase loads: alternating departure phase P1 -> P2 -> P3
-        // Формирование маршрутов для трёхфазной нагрузки: ток идёт по ВСЕМ трём фазам одновременно.
-        // Шаг 0: втекает по P1 -> вытекает одновременно по P2 и P3
-        // Шаг 1: втекает по P2 -> вытекает одновременно по P3 и P1
-        // Шаг 2: втекает по P3 -> вытекает одновременно по P1 и P2
-        var threePhaseStepRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>[3]
-        {
-            new(),
-            new(),
-            new()
-        };
+        // Find routes for three-phase loads: all 3 phase pairs (P1-P2, P2-P3, P3-P1) active simultaneously
+        var threePhaseRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>();
 
         foreach (var motor in activeThreePhaseLoads)
         {
             foreach (var src in threePhaseSources)
             {
-                // Шаг 0: из P1 в P2 и из P1 в P3
-                var r0_12 = FindRoute(src.P1, src.P2, motor.Id);
-                var r0_13 = FindRoute(src.P1, src.P3, motor.Id);
+                var r12 = FindRoute(src.P1, src.P2, motor.Id);
+                var r23 = FindRoute(src.P2, src.P3, motor.Id);
+                var r31 = FindRoute(src.P3, src.P1, motor.Id);
 
-                // Шаг 1: из P2 в P3 и из P2 в P1
-                var r1_23 = FindRoute(src.P2, src.P3, motor.Id);
-                var r1_21 = FindRoute(src.P2, src.P1, motor.Id);
-
-                // Шаг 2: из P3 в P1 и из P3 в P2
-                var r2_31 = FindRoute(src.P3, src.P1, motor.Id);
-                var r2_32 = FindRoute(src.P3, src.P2, motor.Id);
-
-                if (r0_12 is not null || r0_13 is not null || r1_23 is not null || r2_31 is not null)
+                if (r12 is not null || r23 is not null || r31 is not null)
                 {
-                    if (r0_12 is not null) threePhaseStepRoutes[0].Add(WithDc(r0_12, false));
-                    if (r0_13 is not null) threePhaseStepRoutes[0].Add(WithDc(r0_13, false));
-
-                    if (r1_23 is not null) threePhaseStepRoutes[1].Add(WithDc(r1_23, false));
-                    if (r1_21 is not null) threePhaseStepRoutes[1].Add(WithDc(r1_21, false));
-
-                    if (r2_31 is not null) threePhaseStepRoutes[2].Add(WithDc(r2_31, false));
-                    if (r2_32 is not null) threePhaseStepRoutes[2].Add(WithDc(r2_32, false));
+                    if (r12 is not null) threePhaseRoutes.Add(WithDc(r12, false));
+                    if (r23 is not null) threePhaseRoutes.Add(WithDc(r23, false));
+                    if (r31 is not null) threePhaseRoutes.Add(WithDc(r31, false));
                     break;
                 }
             }
         }
 
-        var hasThreePhaseRoutes = threePhaseStepRoutes.Any(step => step.Count > 0);
+        var allRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>(
+            singlePhaseRoutes.Count + threePhaseRoutes.Count);
+        allRoutes.AddRange(singlePhaseRoutes);
+        allRoutes.AddRange(threePhaseRoutes);
 
-        if (hasThreePhaseRoutes)
-        {
-            for (var step = 0; step < 3; step++)
-            {
-                var frameRoutes = new List<List<(Guid WireId, bool Forward, bool IsDc)>>();
-                frameRoutes.AddRange(singlePhaseRoutes);
-                frameRoutes.AddRange(threePhaseStepRoutes[step]);
-                if (frameRoutes.Count > 0)
-                    _currentFlowSequences.Add(frameRoutes);
-            }
-        }
-        else if (singlePhaseRoutes.Count > 0)
-        {
-            _currentFlowSequences.Add(singlePhaseRoutes);
-        }
+        if (allRoutes.Count > 0)
+            _currentFlowSequences.Add(allRoutes);
 
         _currentFlowSequenceIndex = 0;
         RefreshCurrentFlowWires();

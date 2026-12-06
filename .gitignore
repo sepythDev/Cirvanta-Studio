@@ -16,4 +16,4 @@ git push
 echo opencode.exe >> .gitignore
 git add .gitignore
 git commit -m "Ignore opencode.exe"
-git pushopencode.exe 
+
