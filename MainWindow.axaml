@@ -310,6 +310,22 @@
               KeyDown="InlineTextEditor_KeyDown"
               LostFocus="InlineTextEditor_LostFocus"/>
 
+     <!-- Подсказка над курсором: + на клемме, ↕/↔ на кабеле -->
+     <Border x:Name="CursorHint"
+             IsVisible="False"
+             IsHitTestVisible="False"
+             HorizontalAlignment="Left"
+             VerticalAlignment="Top"
+             Width="22" Height="22"
+             Background="Transparent">
+      <TextBlock x:Name="CursorHintText"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Center"
+                 FontSize="16"
+                 FontWeight="Bold"
+                 Foreground="#FFFFFF"/>
+     </Border>
+
      <!-- Всплывающая подсказка КЗ -->
      <Border x:Name="ShortCircuitCallout"
              IsVisible="False"
@@ -547,6 +563,9 @@
         </Button>
         <Button x:Name="ZoomInButton" Classes="tool" Width="28" Height="28" Content="+" FontSize="14" Click="ZoomIn_Click" ToolTip.Tip="Приблизить"/>
         <Button x:Name="ZoomOutButton" Classes="tool" Width="28" Height="28" Content="−" FontSize="14" Click="ZoomOut_Click" ToolTip.Tip="Отдалить"/>
+        <Button x:Name="FitViewButton" Classes="tool" Width="28" Height="28" Padding="0" Click="FitView_Click" ToolTip.Tip="Вся схема (Fit)">
+         <TextBlock Text="⛶" FontSize="13"/>
+        </Button>
         <Border Height="1" Background="#CBD5E1" Margin="3,1"/>
         <Button x:Name="TextToolButton" Classes="tool" Width="28" Height="28" Content="🗛" FontSize="13" Click="TextTool_Click" ToolTip.Tip="Текст"/>
         <Button x:Name="RectToolButton" Classes="tool" Width="28" Height="28" Content="▭" FontSize="14" Click="RectTool_Click" ToolTip.Tip="Прямоугольник"/>
@@ -560,6 +579,40 @@
      </StackPanel>
     </Border>
    </StackPanel>
+
+    <Border x:Name="SelectedPropsBar"
+            IsVisible="False"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Bottom"
+            Margin="0,0,0,16"
+            Padding="10,6"
+            CornerRadius="8"
+            BorderThickness="1"
+            Background="#EE1E242E"
+            BorderBrush="#3B82F6">
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <TextBlock x:Name="PropKindText" VerticalAlignment="Center" FontSize="11" Foreground="#94A3B8"/>
+            <TextBox x:Name="PropTagBox" Width="76" FontSize="12" Padding="5,3"
+                     KeyDown="PropTagBox_KeyDown" LostFocus="PropTagBox_LostFocus"/>
+            <Button x:Name="PropRotateBtn" Content="↻ 90°" Padding="7,4" FontSize="11" Click="RotateToolbar_Click"/>
+
+            <StackPanel x:Name="PropTimerPanel" Orientation="Horizontal" Spacing="4" IsVisible="False">
+                <TextBlock Text="TON(s):" VerticalAlignment="Center" FontSize="11" Foreground="#94A3B8"/>
+                <TextBox x:Name="PropTonBox" Width="44" FontSize="11" Padding="4,3"
+                         KeyDown="PropTimer_KeyDown" LostFocus="PropTimer_LostFocus"/>
+                <TextBlock Text="TOF(s):" VerticalAlignment="Center" FontSize="11" Foreground="#94A3B8"/>
+                <TextBox x:Name="PropTofBox" Width="44" FontSize="11" Padding="4,3"
+                         KeyDown="PropTimer_KeyDown" LostFocus="PropTimer_LostFocus"/>
+            </StackPanel>
+
+            <StackPanel x:Name="PropLampColorPanel" Orientation="Horizontal" Spacing="4" IsVisible="False">
+                <Button Width="18" Height="18" Padding="0" CornerRadius="9" Background="#FACC15" Tag="#FACC15" Click="PropLampColor_Click"/>
+                <Button Width="18" Height="18" Padding="0" CornerRadius="9" Background="#F97316" Tag="#F97316" Click="PropLampColor_Click"/>
+                <Button Width="18" Height="18" Padding="0" CornerRadius="9" Background="#EF4444" Tag="#EF4444" Click="PropLampColor_Click"/>
+                <Button Width="18" Height="18" Padding="0" CornerRadius="9" Background="#22C55E" Tag="#22C55E" Click="PropLampColor_Click"/>
+            </StackPanel>
+        </StackPanel>
+    </Border>
   </Grid>
 
   <!-- 4. СТАТУС-БАР -->

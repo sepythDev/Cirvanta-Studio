@@ -233,9 +233,9 @@ public static class ComponentTerminals
                 new TerminalDefinition("U1", -20, -30, "U1"),
                 new TerminalDefinition("V1", 0, -30, "V1"),
                 new TerminalDefinition("W1", 20, -30, "W1"),
-                new TerminalDefinition("U2", -20, 30, "U2"),
-                new TerminalDefinition("V2", 0, 30, "V2"),
-                new TerminalDefinition("W2", 20, 30, "W2")
+                new TerminalDefinition("W2", -20, 30, "W2"),
+                new TerminalDefinition("U2", 0, 30, "U2"),
+                new TerminalDefinition("V2", 20, 30, "V2")
             };
         }
         if (component.Kind == ComponentKind.AcMotor)

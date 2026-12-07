@@ -1,6 +1,8 @@
 using CircuitForge.Models;
+using System;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace CircuitForge.Services;
@@ -88,9 +90,7 @@ public sealed class CadSimuImportService
     public ImportResult Import(string path)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-        string text;
-        try { text = File.ReadAllText(path, Encoding.GetEncoding("windows-1251")); }
-        catch { text = File.ReadAllText(path, Encoding.UTF8); }
+        var text = ReadCadTextAuto(path);
 
         if (!text.StartsWith("CADe_SIMU*", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Файл не распознан как проект CADe SIMU.");
@@ -102,6 +102,8 @@ public sealed class CadSimuImportService
         var importedSymbols = new HashSet<(int Code, string Tag, CadPoint Origin)>();
         var explicitJunctions = new HashSet<CadPoint>();
         var rawSegments = new List<RawSegment>();
+        var importedTexts = new List<(CadPoint Pos, string Text)>();
+        var importedRects = new List<(CadPoint P1, CadPoint P2)>();
 
         // 1. Сбор компонентов
         foreach (var record in records.Where(r => ComponentKinds.ContainsKey(r.Code)))
@@ -179,6 +181,35 @@ public sealed class CadSimuImportService
             rawSegments.Add(new RawSegment(p1, p2, colorKey));
         }
 
+        foreach (var record in records.Where(r => r.Code == 2))
+        {
+            if (TryReadCableSegment(record, out var p1, out var p2) && p1 != p2)
+                importedRects.Add((p1, p2));
+        }
+
+        foreach (var record in records.Where(r => r.Code == 8))
+        {
+            if (record.Parts.Length < 2) continue;
+            var label = record.Parts[^1].Trim();
+            if (string.IsNullOrWhiteSpace(label)) continue;
+
+            var dataPart = record.Parts[^2];
+            var fields = dataPart.Split('*', StringSplitOptions.RemoveEmptyEntries);
+
+            for (var i = 6; i <= fields.Length - 4; i++)
+            {
+                if (int.TryParse(fields[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out var x1) &&
+                    int.TryParse(fields[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var y1) &&
+                    int.TryParse(fields[i + 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var x2) &&
+                    int.TryParse(fields[i + 3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var y2) &&
+                    x1 > 0 && y1 > 0 && x2 > x1 && y2 > y1)
+                {
+                    importedTexts.Add((new CadPoint(x1, y1), label));
+                    break;
+                }
+            }
+        }
+
         // 3. Собираем все CAD-координаты для расчёта сетки 10 px
         var allCadX = new HashSet<int>();
         var allCadY = new HashSet<int>();
@@ -212,6 +243,17 @@ public sealed class CadSimuImportService
                         allCadX.Add(item.Origin.X + item.CadWidthUnits);
                 }
             }
+        }
+
+        foreach (var rect in importedRects)
+        {
+            allCadX.Add(rect.P1.X); allCadX.Add(rect.P2.X);
+            allCadY.Add(rect.P1.Y); allCadY.Add(rect.P2.Y);
+        }
+        foreach (var txt in importedTexts)
+        {
+            allCadX.Add(txt.Pos.X);
+            allCadY.Add(txt.Pos.Y);
         }
 
         var xConstraints = new List<(int A, int B, double MinDist)>();
@@ -328,6 +370,33 @@ public sealed class CadSimuImportService
             cadPinMap[pt] = (junc.Id, "J");
         }
 
+        foreach (var rect in importedRects)
+        {
+            var x1 = mapX[rect.P1.X]; var x2 = mapX[rect.P2.X];
+            var y1 = mapY[rect.P1.Y]; var y2 = mapY[rect.P2.Y];
+            components.Add(new ComponentModel
+            {
+                Kind = ComponentKind.DrawRectangle,
+                Tag = "",
+                X = (x1 + x2) / 2.0,
+                Y = (y1 + y2) / 2.0,
+                CustomWidth = Math.Max(15, Math.Abs(x2 - x1)),
+                CustomHeight = Math.Max(15, Math.Abs(y2 - y1))
+            });
+        }
+
+        foreach (var txt in importedTexts)
+        {
+            components.Add(new ComponentModel
+            {
+                Kind = ComponentKind.TextLabel,
+                Tag = txt.Text,
+                X = mapX[txt.Pos.X],
+                Y = mapY[txt.Pos.Y],
+                FontSize = 12
+            });
+        }
+
         // 5. Прокладка проводов
         var wires = new List<WireModel>();
         BuildWiresFromCadGraph(rawSegments, cadPinMap, components, wires, mapX, mapY);
@@ -360,6 +429,44 @@ public sealed class CadSimuImportService
             .ToList();
 
         return new ImportResult(project, missing);
+    }
+
+    private static string ReadCadTextAuto(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+
+        // 1. Проверяем UTF-8 (если есть не-ASCII байты и они валидно декодируются в UTF-8)
+        if (bytes.Any(b => b >= 0x80))
+        {
+            try
+            {
+                return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+                    .GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                // Не UTF-8 — выбираем между windows-1251 (кириллица) и windows-1252 (испанский/латиница)
+            }
+        }
+
+        // 2. Если не-ASCII байты (>= 0xC0) стоят подряд в целых словах — это кириллица (windows-1251).
+        // Если они единичные внутри латинских слов (например, LÁMPARAS, SEÑAL) — это windows-1252.
+        int cyrillicPairs = 0;
+        int latinEmbedded = 0;
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            if (bytes[i] < 0xC0) continue;
+            var prevIsAsciiLetter = i > 0 && ((bytes[i - 1] >= 'A' && bytes[i - 1] <= 'Z') || (bytes[i - 1] >= 'a' && bytes[i - 1] <= 'z'));
+            var nextIsAsciiLetter = i + 1 < bytes.Length && ((bytes[i + 1] >= 'A' && bytes[i + 1] <= 'Z') || (bytes[i + 1] >= 'a' && bytes[i + 1] <= 'z'));
+            var prevIsHigh = i > 0 && bytes[i - 1] >= 0xC0;
+            var nextIsHigh = i + 1 < bytes.Length && bytes[i + 1] >= 0xC0;
+
+            if (prevIsHigh || nextIsHigh) cyrillicPairs++;
+            else if (prevIsAsciiLetter || nextIsAsciiLetter) latinEmbedded++;
+        }
+
+        var codePage = cyrillicPairs > latinEmbedded ? "windows-1251" : "windows-1252";
+        return Encoding.GetEncoding(codePage).GetString(bytes);
     }
 
     private static (int CadW, int CadH, int Poles, int StepX, int StepY) GetCadGeometry(int code, ComponentKind kind, int rotation)

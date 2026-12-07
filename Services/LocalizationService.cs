@@ -27,6 +27,7 @@ public static class LocalizationService
     {
         ["Tool_Line_Continue"] = ("Кликните следующую точку линии (Esc — завершить).", "Click next line point (Esc to finish).", "Haga clic en el siguiente punto (Esc para terminar)."),
         ["Menu_Window"] = ("Окно", "Window", "Ventana"),
+        ["MenuExportPng"] = ("Экспорт в PNG...", "Export to PNG...", "Exportar a PNG..."),
         ["Tool_Text"] = ("Текст", "Text", "Texto"),
         ["Tool_Text_Default"] = ("Текст...", "Text...", "Texto..."),
         ["Tool_Rect"] = ("Прямоугольник", "Rectangle", "Rectángulo"),
@@ -54,8 +55,8 @@ public static class LocalizationService
         ["Toolbar_Expand"] = ("Развернуть панель инструментов", "Expand toolbar", "Expandir barra de herramientas"),
         ["Library_Search_Watermark"] = ("Поиск компонентов...", "Search components...", "Buscar componentes..."),
         ["Library_Nothing_Found"] = ("Ничего не найдено", "Nothing found", "No se encontraron resultados"),
-        ["Import_Cad_Unconnected"] = ("Импорт из CADe SIMU: {0} · неподключённых клемм: {1} (отмечены !)", "CADe SIMU import: {0} · unconnected terminals: {1} (marked with !)",
-        "Importado de CADe SIMU: {0} · bornes sin conectar: {1} (marcados con !)"),
+        ["CrossRef_NoMaster_Tooltip"] = ("Нет управляющего элемента (катушки/таймера/реле) с тегом {0}", "No controlling device (coil/timer/relay) with tag {0}", "No hay dispositivo de control (bobina/temporizador/relé) con la etiqueta {0}"),
+        ["Import_Cad_Unconnected"] = ("Импорт из CADe SIMU: {0} · неподключённых клемм: {1} (отмечены !)", "CADe SIMU import: {0} · unconnected terminals: {1} (marked with !)", "Importado de CADe SIMU: {0} · bornes sin conectar: {1} (marcados con !)"),
         ["Tool_Hand"] = ("Перемещать поле (Space / H)", "Pan workspace (Space / H)", "Mover área (Espacio / H)"),
         ["Tool_ZoomIn"] = ("Приблизить", "Zoom In", "Acercar"),
         ["Tool_ZoomOut"] = ("Отдалить", "Zoom Out", "Alejar"),
@@ -74,6 +75,7 @@ public static class LocalizationService
         ["Tool_Delete"] = ("Удалить (Del)", "Delete (Del)", "Eliminar (Del)"),
         ["Tool_WireColor"] = ("Цвет провода", "Wire Color", "Color del cable"),
         ["Tab_New"] = ("Новая вкладка", "New Tab", "Nueva pestaña"),
+
         // Subcategories / Подкатегории
         ["Sub_Power_1P"] = ("Однофазное питание", "Single-Phase Power", "Alimentación Monofásica"),
         ["Sub_Power_3P"] = ("Трёхфазное питание", "Three-Phase Power", "Alimentación Trifásica"),
@@ -117,8 +119,6 @@ public static class LocalizationService
         ["Comp_TimerOffContactNO"] = ("Контакт таймера выкл. NO (7-8)", "Off-Delay Contact NO (7-8)", "Contacto Retardo Desconexión NA (7-8)"),
         ["Comp_TimerOffContactNC"] = ("Контакт таймера выкл. NC (5-6)", "Off-Delay Contact NC (5-6)", "Contacto Retardo Desconexión NC (5-6)"),
         ["Comp_TimerOnOffContactNO_NC"] = ("Контакт таймера вкл/выкл (5-6/7-8)", "On/Off-Delay Contact (5-6/7-8)", "Contacto Retardo Conex./Desconex. (5-6/7-8)"),
-        ["Timer_Delay_On"] = ("TON — задержка включения (сек):", "TON — on-delay (sec):", "TON — retardo a la conexión (seg):"),
-        ["Timer_Delay_Off"] = ("TOF — задержка выключения (сек):", "TOF — off-delay (sec):", "TOF — retardo a la desconexión (seg):"),
         ["Comp_TimerOnDelay"] = ("Таймер задержки включения", "On-Delay Timer", "Temporizador a la Conexión"),
         ["Comp_TimerOffDelay"] = ("Таймер задержки выключения", "Off-Delay Timer", "Temporizador a la Desconexión"),
         ["Comp_TimerOnOffDelay"] = ("Таймер вкл/выкл", "On/Off-Delay Timer", "Temporizador Conexión/Desconexión"),
@@ -128,6 +128,7 @@ public static class LocalizationService
         ["Sim_Timer_Idle"] = ("Ожидание · контакты в исходном положении", "Idle · contacts in normal state", "En reposo · contactos en estado normal"),
         ["Sim_Timer_Counting"] = ("Отсчёт времени ({0:0.#} с)...", "Timing ({0:0.#} s)...", "Temporizando ({0:0.#} s)..."),
         ["Sim_Timer_Active"] = ("Сработал · контакты переключены", "Active · contacts switched", "Activado · contactos conmutados"),
+
         // Categories / Категории / Categorías
         ["Cat_Power"] = ("Электропитание", "Power Supply", "Alimentación"),
         ["Cat_Breakers"] = ("Автоматы", "Breakers & RCD", "Interruptores y Diferenciales"),
@@ -143,7 +144,6 @@ public static class LocalizationService
         ["Menu_New"] = ("Создать", "New", "Nuevo"),
         ["Menu_Open"] = ("Открыть…", "Open…", "Abrir…"),
         ["Menu_Save"] = ("Сохранить", "Save", "Guardar"),
-        ["Menu_Window"] = ("Окно", "Window", "Ventana"),
         ["Menu_Settings"] = ("Настройки", "Settings", "Configuración"),
         ["Menu_Language"] = ("Язык", "Language", "Idioma"),
         ["Menu_Theme"] = ("Тема", "Theme", "Tema"),

@@ -369,7 +369,10 @@ public sealed class CircuitSimulator
     }
 
     private static bool TagMatches(ComponentModel component, string tag) =>
-        string.Equals(component.Tag.Trim(), tag.Trim(), StringComparison.OrdinalIgnoreCase);
+        string.Equals(
+            component.Tag.Trim().TrimStart('-'),
+            tag.Trim().TrimStart('-'),
+            StringComparison.OrdinalIgnoreCase);
 
     public void ToggleSource(Guid id, ProjectDocument project)
     {
@@ -378,8 +381,11 @@ public sealed class CircuitSimulator
         Solve(project);
     }
 
-    public bool Step(ProjectDocument project)
+    public bool Step(ProjectDocument project) => Step(project, out _);
+
+    public bool Step(ProjectDocument project, out bool needsFullRedraw)
     {
+        needsFullRedraw = false;
         if (!IsRunning || _timerStates.Count == 0) return false;
 
         var now = DateTime.UtcNow;
@@ -501,6 +507,7 @@ public sealed class CircuitSimulator
         if (outputChanged)
         {
             Solve(project);
+            needsFullRedraw = true;
             return true;
         }
 
@@ -573,37 +580,33 @@ public sealed class CircuitSimulator
         }
 
         // Detect a hard wire-only short before solving. It would otherwise make an ideal voltage-source matrix inconsistent.
+        var rawGraph = BuildLowResGraph(project, null);
         var rawUnion = BuildWireUnion(project);
         var activeSourceShort = false;
         foreach (var source in project.Components.Where(c => IsSource(c.Kind) && _sourceEnabled.GetValueOrDefault(c.Id)))
         {
             var liveTerminals = GetLiveTerminalIds(source).ToList();
-            var liveRoots = liveTerminals.Select(t => rawUnion.Find(new TerminalNode(source.Id, t))).ToList();
-            var neutralRoot = rawUnion.Find(new TerminalNode(source.Id, "R"));
-            if (liveRoots.Any(root => root == neutralRoot) || liveRoots.Distinct().Count() != liveRoots.Count)
+            var neutralNode = new TerminalNode(source.Id, "R");
+            var neutralRoot = rawUnion.Find(neutralNode);
+
+            foreach (var t in liveTerminals)
             {
-                HasShortCircuit = true;
-                activeSourceShort = true;
-                ShortCircuitComponentIds.Add(source.Id);
-                var shortPair = liveTerminals.Select((terminal, index) => (terminal, root: liveRoots[index]))
-                    .FirstOrDefault(item => item.root == neutralRoot);
-                if (shortPair.terminal is not null)
+                var liveNode = new TerminalNode(source.Id, t);
+                if (rawUnion.Find(liveNode) == neutralRoot)
                 {
-                    var liveNode = new TerminalNode(source.Id, shortPair.terminal);
-                    var neutralNode = new TerminalNode(source.Id, "R");
-                    AddShortCircuitPoint(FindWirePathMidpoint(project, liveNode, neutralNode));
-                    foreach (var wid in FindWirePathIds(project, liveNode, neutralNode))
-                        ShortCircuitWireIds.Add(wid);
-                    ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Source_LN", source.Tag, shortPair.terminal, "R");
+                    activeSourceShort = true;
+                    DiagnoseShortCircuitLoop(project, rawGraph, liveNode, neutralNode);
                 }
-                else if (liveTerminals.Count > 1)
+            }
+            for (var i = 0; i < liveTerminals.Count; i++)
+            for (var j = i + 1; j < liveTerminals.Count; j++)
+            {
+                var nodeA = new TerminalNode(source.Id, liveTerminals[i]);
+                var nodeB = new TerminalNode(source.Id, liveTerminals[j]);
+                if (rawUnion.Find(nodeA) == rawUnion.Find(nodeB))
                 {
-                    var nodeA = new TerminalNode(source.Id, liveTerminals[0]);
-                    var nodeB = new TerminalNode(source.Id, liveTerminals[1]);
-                    AddShortCircuitPoint(FindWirePathMidpoint(project, nodeA, nodeB));
-                    foreach (var wid in FindWirePathIds(project, nodeA, nodeB))
-                        ShortCircuitWireIds.Add(wid);
-                    ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Source_PP", source.Tag, liveTerminals[0], liveTerminals[1]);
+                    activeSourceShort = true;
+                    DiagnoseShortCircuitLoop(project, rawGraph, nodeA, nodeB);
                 }
             }
         }
@@ -1267,66 +1270,22 @@ public sealed class CircuitSimulator
         _conductingPairs = resistors.Where(r => r.R < OpenResistance * 0.5)
             .Select(r => (r.A, r.B)).ToList();
 
+        var lowResList = resistors.Where(r => r.R <= 0.5).ToList();
+        var lowResGraph = BuildLowResGraph(project, lowResList);
+
         var shortUnion = new UnionFind();
         foreach (var component in project.Components)
             foreach (var terminal in ComponentTerminals.Get(component))
                 shortUnion.Add(new TerminalNode(component.Id, terminal.Id));
         foreach (var wire in project.Wires)
             shortUnion.Union(new TerminalNode(wire.StartComponentId, wire.StartTerminalId), new TerminalNode(wire.EndComponentId, wire.EndTerminalId));
-        foreach (var resistor in resistors.Where(r => r.R <= 0.5))
+        foreach (var resistor in lowResList)
             shortUnion.Union(resistor.A, resistor.B);
 
-        bool HasLowResistanceShort(TerminalNode live, TerminalNode neutral) => shortUnion.Find(live) == shortUnion.Find(neutral);
         void MarkLowResistanceShort(TerminalNode live, TerminalNode neutral)
         {
-            if (!HasLowResistanceShort(live, neutral)) return;
-            HasShortCircuit = true;
-
-            // Ищем элемент аварии (исключая автоматы, УЗО и предохранители, которые просто пропускают ток)
-            var faultComponent = resistors
-                .Where(r => r.R <= 0.5)
-                .Where(r => shortUnion.Find(r.A) == shortUnion.Find(live))
-                .Select(r => project.Components.FirstOrDefault(c => c.Id == r.A.ComponentId))
-                .FirstOrDefault(c => c is not null && !IsProtective(c.Kind));
-
-            if (faultComponent is not null)
-                ShortCircuitComponentIds.Add(faultComponent.Id);
-
-            // Ищем провод непосредственного короткого замыкания между двумя потенциалами
-            var directShortWire = project.Wires.FirstOrDefault(w =>
-                (shortUnion.Find(new TerminalNode(w.StartComponentId, w.StartTerminalId)) == shortUnion.Find(live) &&
-                 shortUnion.Find(new TerminalNode(w.EndComponentId, w.EndTerminalId)) == shortUnion.Find(neutral)) ||
-                (shortUnion.Find(new TerminalNode(w.StartComponentId, w.StartTerminalId)) == shortUnion.Find(neutral) &&
-                 shortUnion.Find(new TerminalNode(w.EndComponentId, w.EndTerminalId)) == shortUnion.Find(live)));
-
-            if (directShortWire is not null)
-            {
-                ShortCircuitWireIds.Add(directShortWire.Id);
-                var mid = FindWirePathMidpoint(project,
-                    new TerminalNode(directShortWire.StartComponentId, directShortWire.StartTerminalId),
-                    new TerminalNode(directShortWire.EndComponentId, directShortWire.EndTerminalId));
-                AddShortCircuitPoint(mid);
-            }
-            else if (faultComponent is not null && _shortCircuitPoints.Count == 0)
-            {
-                AddShortCircuitPoint((faultComponent.X, faultComponent.Y));
-            }
-
-            if (ShortCircuitDetails is null)
-            {
-                var c1 = project.Components.FirstOrDefault(c => c.Id == live.ComponentId);
-                var c2 = project.Components.FirstOrDefault(c => c.Id == neutral.ComponentId);
-                ShortCircuitDetails = faultComponent is not null
-                    ? LocalizationService.Get("Short_Circuit_Through_Comp",
-                        c1?.Tag ?? "?", live.TerminalId,
-                        c2?.Tag ?? "?", neutral.TerminalId,
-                        faultComponent.Tag, faultComponent.X, faultComponent.Y)
-                    : LocalizationService.Get("Short_Circuit_Direct_Markers",
-                        c1?.Tag ?? "?", live.TerminalId,
-                        c2?.Tag ?? "?", neutral.TerminalId,
-                        _shortCircuitPoints.Count > 0 ? _shortCircuitPoints[0].X : (c1?.X ?? 0),
-                        _shortCircuitPoints.Count > 0 ? _shortCircuitPoints[0].Y : (c1?.Y ?? 0));
-            }
+            if (shortUnion.Find(live) != shortUnion.Find(neutral)) return;
+            DiagnoseShortCircuitLoop(project, lowResGraph, live, neutral);
         }
         foreach (var source in activeSources)
         {
@@ -1422,8 +1381,43 @@ public sealed class CircuitSimulator
         for (var k = 0; k < voltageSources.Count; k++) maxSourceCurrent = Math.Max(maxSourceCurrent, Complex.Abs(solution[nodeCount + k]));
         if (maxSourceCurrent > 80)
         {
-            ShortCircuitDetails ??= LocalizationService.Get("Short_Circuit_Overcurrent");
             HasShortCircuit = true;
+            var faultResistors = resistors
+                .Select(r => (
+                    r.A, r.B,
+                    Current: Complex.Abs(
+                        terminalVoltages.GetValueOrDefault(r.A) -
+                        terminalVoltages.GetValueOrDefault(r.B)) / Math.Max(ClosedContactResistance, r.R)))
+                .Where(x => x.Current > 40)
+                .OrderByDescending(x => x.Current)
+                .ToList();
+
+            foreach (var fr in faultResistors)
+            {
+                ShortCircuitComponentIds.Add(fr.A.ComponentId);
+                var comp = project.Components.FirstOrDefault(c => c.Id == fr.A.ComponentId);
+                if (comp is not null && _shortCircuitPoints.Count == 0)
+                    AddShortCircuitPoint((comp.X, comp.Y));
+            }
+
+            if (ShortCircuitDetails is null && faultResistors.Count > 0)
+            {
+                var topComp = project.Components.FirstOrDefault(c => c.Id == faultResistors[0].A.ComponentId);
+                ShortCircuitDetails = topComp is not null
+                    ? LocalizationService.CurrentLanguage switch
+                    {
+                        AppLanguage.En =>
+                            $"Overcurrent ({maxSourceCurrent:0.0} A) through {topComp.Tag}.\n" +
+                            $"How to fix: check the load or a parallel short in the {topComp.Tag} branch.",
+                        AppLanguage.Es =>
+                            $"Sobrecorriente ({maxSourceCurrent:0.0} A) en {topComp.Tag}.\n" +
+                            $"Cómo solucionarlo: revise la carga o un cortocircuito en la rama de {topComp.Tag}.",
+                        _ =>
+                            $"Превышен допустимый ток ({maxSourceCurrent:0.0} А) через {topComp.Tag}.\n" +
+                            $"Как исправить: проверьте нагрузку или параллельное замыкание в ветви {topComp.Tag}."
+                    }
+                    : LocalizationService.Get("Short_Circuit_Overcurrent");
+            }
             return null;
         }
 
@@ -1512,6 +1506,262 @@ public sealed class CircuitSimulator
         var angle = component.Rotation * Math.PI / 180.0;
         return (component.X + terminal.OffsetX * Math.Cos(angle) - terminal.OffsetY * Math.Sin(angle),
             component.Y + terminal.OffsetX * Math.Sin(angle) + terminal.OffsetY * Math.Cos(angle));
+    }
+
+    private sealed record ShortGraphEdge(TerminalNode Next, Guid? WireId, ComponentModel? Component);
+
+    private static Dictionary<TerminalNode, List<ShortGraphEdge>> BuildLowResGraph(
+        ProjectDocument project,
+        IEnumerable<(TerminalNode A, TerminalNode B, double R)>? lowResDevices)
+    {
+        var graph = new Dictionary<TerminalNode, List<ShortGraphEdge>>();
+        void AddEdge(TerminalNode a, TerminalNode b, Guid? wireId, ComponentModel? comp)
+        {
+            if (!graph.TryGetValue(a, out var la)) graph[a] = la = new();
+            if (!graph.TryGetValue(b, out var lb)) graph[b] = lb = new();
+            la.Add(new ShortGraphEdge(b, wireId, comp));
+            lb.Add(new ShortGraphEdge(a, wireId, comp));
+        }
+
+        var componentIds = project.Components.Select(c => c.Id).ToHashSet();
+        foreach (var wire in project.Wires)
+        {
+            if (!componentIds.Contains(wire.StartComponentId) || !componentIds.Contains(wire.EndComponentId))
+                continue;
+            AddEdge(
+                new TerminalNode(wire.StartComponentId, wire.StartTerminalId),
+                new TerminalNode(wire.EndComponentId, wire.EndTerminalId),
+                wire.Id, null);
+        }
+
+        if (lowResDevices is not null)
+        {
+            var compMap = project.Components.ToDictionary(c => c.Id);
+            foreach (var (a, b, _) in lowResDevices)
+            {
+                compMap.TryGetValue(a.ComponentId, out var comp);
+                AddEdge(a, b, null, comp);
+            }
+        }
+
+        return graph;
+    }
+
+    private static List<(TerminalNode From, TerminalNode To, ShortGraphEdge Edge)>? FindShortestLowResPath(
+        Dictionary<TerminalNode, List<ShortGraphEdge>> graph,
+        TerminalNode start,
+        TerminalNode target)
+    {
+        if (start == target) return new();
+        var queue = new Queue<TerminalNode>();
+        var prev = new Dictionary<TerminalNode, (TerminalNode From, ShortGraphEdge Edge)>();
+        var visited = new HashSet<TerminalNode> { start };
+        queue.Enqueue(start);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (cur == target)
+            {
+                var path = new List<(TerminalNode, TerminalNode, ShortGraphEdge)>();
+                for (var node = target; node != start;)
+                {
+                    var step = prev[node];
+                    path.Add((step.From, node, step.Edge));
+                    node = step.From;
+                }
+                path.Reverse();
+                return path;
+            }
+
+            if (!graph.TryGetValue(cur, out var edges)) continue;
+            foreach (var edge in edges)
+            {
+                if (!visited.Add(edge.Next)) continue;
+                prev[edge.Next] = (cur, edge);
+                queue.Enqueue(edge.Next);
+            }
+        }
+        return null;
+    }
+
+    private static (double X, double Y) GetTerminalWorldCoords(ComponentModel c, string terminalId)
+    {
+        var term = ComponentTerminals.Get(c).FirstOrDefault(t => t.Id == terminalId);
+        if (term is null) return (c.X, c.Y);
+        var rad = ((c.Rotation % 360) + 360) % 360 * Math.PI / 180.0;
+        return (
+            c.X + term.OffsetX * Math.Cos(rad) - term.OffsetY * Math.Sin(rad),
+            c.Y + term.OffsetX * Math.Sin(rad) + term.OffsetY * Math.Cos(rad)
+        );
+    }
+
+    private static string FormatNodeLabel(ProjectDocument project, TerminalNode node)
+    {
+        var comp = project.Components.FirstOrDefault(c => c.Id == node.ComponentId);
+        if (comp is null) return node.TerminalId;
+
+        if (ComponentTerminals.IsPowerMarker(comp.Kind))
+            return node.TerminalId;
+
+        if (IsSource(comp.Kind))
+        {
+            return node.TerminalId switch
+            {
+                "L" => comp.Kind == ComponentKind.Supply24V ? "+24V" : "L1",
+                "R" => comp.Kind == ComponentKind.Supply24V ? "0V" : "N",
+                _ => node.TerminalId
+            };
+        }
+
+        var tag = string.IsNullOrWhiteSpace(comp.Tag) ? comp.Kind.ToString() : comp.Tag;
+        return $"{tag} [{node.TerminalId}]";
+    }
+
+    private void DiagnoseShortCircuitLoop(
+        ProjectDocument project,
+        Dictionary<TerminalNode, List<ShortGraphEdge>> graph,
+        TerminalNode nodeA,
+        TerminalNode nodeB)
+    {
+        var path = FindShortestLowResPath(graph, nodeA, nodeB);
+        if (path is null || path.Count == 0) return;
+
+        HasShortCircuit = true;
+
+        var wiresInLoop = path
+            .Where(s => s.Edge.WireId is Guid)
+            .Select(s => (s.From, s.To, WireId: s.Edge.WireId!.Value))
+            .ToList();
+
+        foreach (var w in wiresInLoop)
+            ShortCircuitWireIds.Add(w.WireId);
+
+        var compsInLoop = path
+            .Where(s => s.Edge.Component is not null)
+            .Select(s => s.Edge.Component!)
+            .DistinctBy(c => c.Id)
+            .ToList();
+
+        // Не подсвечиваем автоматы/предохранители, если в петле есть контакторы/перемычки/кнопки
+        var nonProtective = compsInLoop.Where(c => !IsProtective(c.Kind) && !IsSource(c.Kind)).ToList();
+        var highlightComps = nonProtective.Count > 0 ? nonProtective : compsInLoop;
+        foreach (var c in highlightComps)
+            ShortCircuitComponentIds.Add(c.Id);
+
+        // Выбираем точную точку для искры
+        var contactors = compsInLoop.Where(c => c.Kind is ComponentKind.Contactor2P or ComponentKind.Contactor3P or ComponentKind.Contactor4P).ToList();
+        var switches = compsInLoop.Where(c =>
+            IsButton(c.Kind) || IsContactSwitch(c.Kind) ||
+            c.Kind is ComponentKind.LimitSwitchNO or ComponentKind.LimitSwitchNC
+                or ComponentKind.AuxContactNO or ComponentKind.AuxContactNC or ComponentKind.AuxContactNO_NC
+                or ComponentKind.ConContact
+                or ComponentKind.TimerOnContactNO or ComponentKind.TimerOnContactNC
+                or ComponentKind.TimerOffContactNO or ComponentKind.TimerOffContactNC
+                or ComponentKind.TimerOnOffContactNO_NC).ToList();
+        var motorJumpers = compsInLoop.Where(c => c.Kind == ComponentKind.AcMotorStarDelta).ToList();
+
+        if (contactors.Count >= 2)
+        {
+            // Искру ставим на провод между конфликтующими контакторами (или на второй контактор)
+            AddShortCircuitPoint((contactors[1].X, contactors[1].Y));
+        }
+        else if (wiresInLoop.Count > 0)
+        {
+            var midStep = wiresInLoop[wiresInLoop.Count / 2];
+            var wire = project.Wires.FirstOrDefault(w => w.Id == midStep.WireId);
+            if (wire?.Waypoints is { Count: > 0 } wps)
+            {
+                var wp = wps[wps.Count / 2];
+                AddShortCircuitPoint((wp.X, wp.Y));
+            }
+            else
+            {
+                var c1 = project.Components.FirstOrDefault(c => c.Id == midStep.From.ComponentId);
+                var c2 = project.Components.FirstOrDefault(c => c.Id == midStep.To.ComponentId);
+                if (c1 is not null && c2 is not null)
+                {
+                    var p1 = GetTerminalWorldCoords(c1, midStep.From.TerminalId);
+                    var p2 = GetTerminalWorldCoords(c2, midStep.To.TerminalId);
+                    AddShortCircuitPoint(((p1.X + p2.X) / 2.0, (p1.Y + p2.Y) / 2.0));
+                }
+            }
+        }
+        else if (highlightComps.Count > 0)
+        {
+            AddShortCircuitPoint((highlightComps[0].X, highlightComps[0].Y));
+        }
+
+        if (ShortCircuitDetails is not null) return;
+
+        var labelA = FormatNodeLabel(project, nodeA);
+        var labelB = FormatNodeLabel(project, nodeB);
+
+        var lang = LocalizationService.CurrentLanguage;
+
+        if (contactors.Count >= 2)
+        {
+            var names = string.Join(lang == AppLanguage.En ? " & " : lang == AppLanguage.Es ? " y " : " и ", contactors.Select(c => c.Tag));
+            ShortCircuitDetails = lang switch
+            {
+                AppLanguage.En =>
+                    $"Short circuit ({labelA} & {labelB}): contactors {names} are closed simultaneously.\n" +
+                    $"How to fix: add mutual NC interlocking in their coil circuits or turn off one contactor.",
+                AppLanguage.Es =>
+                    $"Cortocircuito ({labelA} y {labelB}): los contactores {names} están cerrados a la vez.\n" +
+                    $"Cómo solucionarlo: añada un enclavamiento NC mutuo en sus bobinas o desconecte uno.",
+                _ =>
+                    $"Межфазное КЗ ({labelA} и {labelB}): одновременно замкнуты контакторы {names}.\n" +
+                    $"Как исправить: добавьте взаимную NC-блокировку в цепях их катушек или отключите один из них."
+            };
+        }
+        else if (motorJumpers.Count > 0)
+        {
+            var mTag = motorJumpers[0].Tag;
+            ShortCircuitDetails = lang switch
+            {
+                AppLanguage.En =>
+                    $"Short circuit at motor {mTag} terminals ({labelA} & {labelB}).\n" +
+                    $"How to fix: check the Star/Delta links — conflicting phases are connected to the same winding.",
+                AppLanguage.Es =>
+                    $"Cortocircuito en los bornes del motor {mTag} ({labelA} y {labelB}).\n" +
+                    $"Cómo solucionarlo: revise los puentes Estrella/Triángulo — hay fases en conflicto.",
+                _ =>
+                    $"КЗ на клеммах двигателя {mTag} ({labelA} и {labelB}).\n" +
+                    $"Как исправить: проверьте перемычки Звезда/Треугольник — на обмотку поданы конфликтующие фазы."
+            };
+        }
+        else if (contactors.Count == 1 || switches.Count > 0)
+        {
+            var dev = contactors.FirstOrDefault() ?? switches[0];
+            ShortCircuitDetails = lang switch
+            {
+                AppLanguage.En =>
+                    $"Short circuit through closed {dev.Tag} ({labelA} & {labelB}) — circuit is closed without a load.\n" +
+                    $"How to fix: connect a load (coil, lamp or motor) after {dev.Tag} or remove the extra bridge.",
+                AppLanguage.Es =>
+                    $"Cortocircuito a través de {dev.Tag} cerrado ({labelA} y {labelB}) — circuito cerrado sin carga.\n" +
+                    $"Cómo solucionarlo: conecte una carga (bobina, lámpara o motor) después de {dev.Tag} o elimine el puente.",
+                _ =>
+                    $"КЗ через замкнутый {dev.Tag} ({labelA} и {labelB}) — цепь замкнута без нагрузки.\n" +
+                    $"Как исправить: подключите после {dev.Tag} нагрузку (катушку, лампу или мотор) либо удалите лишнюю перемычку."
+            };
+        }
+        else
+        {
+            ShortCircuitDetails = lang switch
+            {
+                AppLanguage.En =>
+                    $"Direct wire short circuit between {labelA} and {labelB} (no load).\n" +
+                    $"How to fix: remove or reconnect the wire highlighted in red.",
+                AppLanguage.Es =>
+                    $"Cortocircuito directo entre {labelA} y {labelB} (sin carga).\n" +
+                    $"Cómo solucionarlo: elimine o reconecte el cable resaltado en rojo.",
+                _ =>
+                    $"Прямое КЗ по проводам между {labelA} и {labelB} (нагрузка отсутствует).\n" +
+                    $"Как исправить: удалите или переподключите выделенный красным кабель."
+            };
+        }
     }
 
     private bool IsLoadPowered(ComponentModel c, SolveResult result, ProjectDocument project)
@@ -1938,7 +2188,7 @@ private void UpdateStatuses(ProjectDocument project)
                 ComponentKind.TimerOnContactNO or ComponentKind.TimerOffContactNO => LocalizationService.Get(_auxClosed.GetValueOrDefault(c.Id) ? "Sim_Aux_NO_Closed" : "Sim_Aux_NO_Open"),
                 ComponentKind.TimerOnContactNC or ComponentKind.TimerOffContactNC => LocalizationService.Get(_auxClosed.GetValueOrDefault(c.Id) ? "Sim_Aux_NC_Closed" : "Sim_Aux_NC_Open"),
                 ComponentKind.TimerOnOffContactNO_NC => LocalizationService.Get(_auxClosed.GetValueOrDefault(c.Id) ? "Sim_Aux_NONC_Closed" : "Sim_Aux_NONC_Open"),
-                ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay => GetTimerRemainingSeconds(c) > 0.05 ? LocalizationService.Get("Sim_Timer_Counting", GetTimerRemainingSeconds(c)) : LocalizationService.Get(IsTimerOutputActive(c.Id) ? "Sim_Timer_Active" : "Sim_Timer_Idle"),
+                ComponentKind.TimerOnDelay or ComponentKind.TimerOffDelay or ComponentKind.TimerOnOffDelay => GetTimerRemainingSeconds(c) > 0.005 ? LocalizationService.Get("Sim_Timer_Counting", GetTimerRemainingSeconds(c)) : LocalizationService.Get(IsTimerOutputActive(c.Id) ? "Sim_Timer_Active" : "Sim_Timer_Idle"),
                 ComponentKind.LimitSwitchNO => LocalizationService.Get(_switchClosed.GetValueOrDefault(c.Id) ? "Sim_Limit_NO_On" : "Sim_Limit_NO_Off"),
                 ComponentKind.LimitSwitchNC => LocalizationService.Get(_switchClosed.GetValueOrDefault(c.Id) ? "Sim_Limit_NC_On" : "Sim_Limit_NC_Off"),
                 ComponentKind.PushButtonNO => LocalizationService.Get(_pressedButtons.GetValueOrDefault(c.Id) ? "Sim_Btn_NO_Pressed" : "Sim_Btn_NO_Released"),
